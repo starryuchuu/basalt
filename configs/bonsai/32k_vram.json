@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "../../models/Ternary-Bonsai-2.5-27B-PTQ1_0.basalt",
+      "gpu": "0",
+      "max-context": 32768,
+      "kv": "nvfp4",
+      "spec": 4,
+      "fit-max-tokens": true
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

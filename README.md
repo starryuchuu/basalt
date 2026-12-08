@@ -96,12 +96,34 @@ See [configuration](docs/configuration/index.md) and [example configurations](do
 | [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
 | [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
 | [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+| [Ternary-Bonsai-2.5-27B (`PTQ1_0`)](docs/models/bonsai-ptq1_0.md) | up to 256K (`nvfp4` KV + `far_kv` streaming) | adaptive multilingual MTP | optional (`--mmproj`) | [convert from PrismML GGUF](docs/models/bonsai-ptq1_0.md#1-quick-commands) | [guide & baselines](docs/models/bonsai-ptq1_0.md#6-verified-ac-power-performance-baselines-rtx-5060-laptop-8-gb-95w) |
 
 Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
 
 STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with `--gpu-mode peer` and further models to follow.
 
 All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
+
+## Ternary-Bonsai-2.5-27B (`PTQ1_0`) Branch Highlights
+
+This branch (`feat/bonsai-ptq1_0`) adds native **1.75 bpw `PTQ1_0` ternary quantization** and **128K/256K NVFP4 KV-streaming + adaptive multilingual MTP** support for **Ternary-Bonsai-2.5-27B** on Blackwell (`sm_120`), synced with latest upstream `jesdga95/basalt:main` (including `Qwen4-35B-A3B` and merged upstream PRs [#1814](https://github.com/jesdga95/basalt/pull/1814) & [#1886](https://github.com/jesdga95/basalt/pull/1886)):
+
+- **Blackwell `PTQ1_0` Kernels** (`src/kernels/cuda/ptq1_0.cu`): 2-barrier register-first FWHT, coalesced 2-row `__ldcs` `dp4a` decode (`T=1` PDL), double-buffered Ping-Pong INT8 Tensor Core prefill, fused `RMSNorm`/`AttnGate`/`SwiGLU` quantizers, and inverse-FWHT embedding lookup.
+- **2-CTA/SM XOR-Swizzled GQA & Native NVFP4 Prefill** (`src/kernels/cuda/gqa_attn.cu`): bank-conflict-free `HD=256, NTL=2` dynamic SMEM decode (upstreamed in [#1814](https://github.com/jesdga95/basalt/pull/1814) & [#1886](https://github.com/jesdga95/basalt/pull/1886)) sharing one `far_kv` PCIe pass across `spec=5`, plus software-pipelined native NVFP4 prompt attention (~1 GiB VRAM saved).
+- **Adaptive Multilingual MTP & 16K Ring Buffer**: dynamically expands MTP head across English/code (`65K`), CJK (`156K`), and full vocab + trailing 512 special/tool tokens with zero-DMA mapped readout, 18 MiB 16K ring KV, and `MTP_PREFILL_LEAN` prefix skipping.
+- **Self-Contained GGUF Converter & Presets**: `tools/convert/bonsai_gguf.py` (with optional `--mmproj` vision bundling), presets in `configs/bonsai/` (`32k_vram`, `64k_stream`, `128k_agent`, `256k_agent`), kernel parity tests (`tests/kernels/ptq1_0_parity.cpp`), and end-to-end regression suite (`scripts/bonsai/bench.py`).
+
+### Verified Baselines (RTX 5060 Laptop 8 GB, 95 W AC)
+
+| Benchmark | Result | Notes |
+| :--- | :---: | :--- |
+| `tg128 spec=0` (4K VRAM) | **54.7 tok/s** | ~94% of 384 GB/s GDDR7 ceiling |
+| `tg128 spec=4` (code / zh / prose) | **135.2 / 92.3 / 86.4 tok/s** | 100% bitwise greedy match vs `spec=0` |
+| `pp512` / `pp2048` (with MTP) | **1,331 / 1,285 tok/s** | Ping-Pong INT8 TC + native NVFP4 prompt attn |
+| `128K` Agent (`kv_resident=4096`, `spec=5`) | **44.1 tok/s** | 7.80 GiB VRAM + 5.79 GiB host RAM |
+| `256K` Agent (`kv_resident=4096`, `spec=5`) | **~24.5 tok/s** | 7.81 GiB VRAM + 9.20 GiB host RAM |
+
+See [docs/models/bonsai-ptq1_0.md](docs/models/bonsai-ptq1_0.md) for full build, conversion, benchmark, and serve instructions.
 
 ## Video
 
@@ -117,7 +139,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
   [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
   [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),
+  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md), [Ternary-Bonsai-2.5-27B](docs/models/bonsai-ptq1_0.md),
   [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
@@ -131,7 +153,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
   kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 - **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
   [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
+  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter; [PrismML](https://huggingface.co/prism-ml)'s Ternary-Bonsai-2.5-27B.
 
 Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
 [sponsored](https://github.com/sponsors/jesdga95) the project.
