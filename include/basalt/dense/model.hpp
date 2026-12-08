@@ -47,6 +47,8 @@ struct Linear {
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
+    const float* hadamard_signs = nullptr;   // PTQ1_0: device [cols] (+/-1.0f) for signed FWHT-1024
+    bool gdn_v_perm = false;                 // PTQ1_0 ssm_out: permute tiled [128,16,3] -> grouped [128,3,16] before FWHT
 };
 
 struct Layer {
@@ -119,7 +121,9 @@ struct Geometry {
 
 struct Weights {
     std::vector<Layer> layers;
-    const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
+    const void* embd = nullptr;          ///< bf16 or PTQ1_0 [n_vocab][n_embd], device-visible (may be mapped host memory)
+    int embd_type = 30;                  ///< 30 = BF16, 143 = PTQ1_0 (inverse Hadamard)
+    const float* embd_signs = nullptr;   ///< PTQ1_0: device [n_embd] (+/-1.0f) for inverse FWHT-1024
     const float* out_norm = nullptr;
     Linear head;
     Mtp mtp;

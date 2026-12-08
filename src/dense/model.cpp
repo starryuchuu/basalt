@@ -9,6 +9,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/ptq1_0.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
@@ -79,6 +80,13 @@ std::string Geometry::check() const {
 namespace {
 
 // bytes of the decode window's scratch
+int plan_model_rows(int sessions, int spec = 16) {
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && total_b <= (12ull << 30) && sessions <= 1 && spec <= 16)
+        return 16;
+    return window_rows(sessions);
+}
+
 // the block drafter's rows in the window scratch
 size_t block_scratch_floats(const Geometry& g, const BlockDrafter& bd, int rows) {
     if (!bd.present) return 0;
@@ -91,11 +99,17 @@ int64_t widest_input(const Geometry& g) {
     const size_t AQ = (size_t) g.n_head * g.head_dim;
     return (int64_t) std::max<size_t>({(size_t) g.n_embd, (size_t) g.n_ff, (size_t) g.value_width(), AQ, 2 * (size_t) g.n_embd});
 }
-// a window's activation buffers for the widest input: the window gemm's bf16 rows, MMQ's q8_1 rows
+// a window's activation buffers for the widest input: the window gemm's bf16 rows, MMQ/PTQ1_0's q8_1 rows
 size_t act_slot(const Geometry& g, int rows) {
-    return (kernels::wgemm::act_bytes(widest_input(g)) * (rows / kernels::wgemm::kRows) + 255) / 256 * 256;
+    const size_t groups = std::max<size_t>(1, ((size_t) rows + kernels::wgemm::kRows - 1) / kernels::wgemm::kRows);
+    return (kernels::wgemm::act_bytes(widest_input(g)) * groups + 255) / 256 * 256;
 }
-size_t q8_slot(const Geometry& g, int rows) { return (prefill::mmq::q8_bytes(rows, widest_input(g)) + 255) / 256 * 256; }
+size_t q8_slot(const Geometry& g, int rows) {
+    const int64_t w = widest_input(g);
+    const size_t bytes = std::max(prefill::mmq::q8_bytes(rows, w),
+                                  kernels::ptq1_0::pt_act_bytes(rows, (w + 127) & ~int64_t{127}));
+    return (bytes + 255) / 256 * 256;
+}
 
 // The window gemm's split-K workspace for every call a window makes (forward.cpp): the groups and each matrix alone, in
 // either format (a superset is harmless).
@@ -112,7 +126,8 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
     std::vector<Shape> shapes = {{{2 * AQ, KV, KV}, 3, H, wg::Epilogue::Store}, {{2 * AQ}, 1, H, wg::Epilogue::Store},
                                  {{KV}, 1, H, wg::Epilogue::Store},          {{H}, 1, AQ, wg::Epilogue::Add},
                                  {{F, F}, 2, H, wg::Epilogue::SwiGLU},       {{F}, 1, H, wg::Epilogue::Store},
-                                 {{H}, 1, F, wg::Epilogue::Add},             {{g.n_vocab}, 1, H, wg::Epilogue::Store},
+                                 {{H}, 1, F, wg::Epilogue::Add},             {{H}, 1, 2 * H, wg::Epilogue::Store},
+                                 {{g.n_vocab}, 1, H, wg::Epilogue::Store},
                                  {{256}, 1, H, wg::Epilogue::Store},   // the block drafter's selector (its rank)
                                  {{kDraftVocab}, 1, H, wg::Epilogue::Store}};   // and its head's rows
     if (g.gdn_layers() > 0) {
@@ -138,8 +153,9 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
             if (!ok || (f != wg::Format::Nvfp4 && sh.epi == wg::Epilogue::SwiGLU)) continue;
             size_t p, t;
             wg::workspace_need(c, p, t);
-            partial = std::max(partial, p * (rows / wg::kRows));   // a batch window's row groups each have their own part
-            tickets = std::max(tickets, t * (rows / wg::kRows));
+            const size_t groups = std::max<size_t>(1, ((size_t) rows + wg::kRows - 1) / wg::kRows);
+            partial = std::max(partial, p * groups);   // a batch window's row groups each have their own part
+            tickets = std::max(tickets, t * groups);
         }
 }
 
@@ -162,9 +178,11 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
-    const size_t keep = 6 * T * H * 4 + H * 4 +
-                        std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
-                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
+    const size_t xq_b = std::max({prefill::mmq::q8_bytes(T, (int64_t) widest),
+                                  prefill::fp8::act_bytes(T, (int64_t) widest),
+                                  kernels::ptq1_0::int8_act_bytes((int) T, (int64_t) widest)});
+    const size_t keep = 6 * T * H * 4 + H * 4 + xq_b +
+                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 6 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
@@ -349,9 +367,11 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
-    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
-    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    // NVFP4 prompt attention decodes NVFP4 tiles on the fly (both VRAM and streamed pinned RAM): zero m->kv8 and zero m->stage!
+    const uint64_t stage = (g.attn_layers() > 0 && kv != 2) ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
+    size_t free_b = 0, total_b = 0;
+    const uint64_t pad = (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && total_b <= (12ull << 30)) ? (64ull << 20) : (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context, plan_model_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + pad;
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -370,7 +390,9 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     uint64_t b = 64 * 256;
     for (int il = lb; il < (le > 0 ? le : g.n_layers); ++il) b += session_layer_bytes(g, il, max_context, kv, kv_resident);
     if (lb > 0) return b;
-    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
+    const int mtp_kv = kv == 2 ? 2 : (kv > 0 ? 1 : 0);   // match NVFP4 when --kv nvfp4, else INT8 when quantized (lossless for drafter)
+    const int64_t mtp_cells = (kv_resident > 0 && max_context > 16384) ? 16384 : max_context;
+    const uint64_t drafter = mtp ? (uint64_t) mtp_cells * cell_bytes(g, mtp_kv) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
                                  : 0;
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
@@ -628,7 +650,9 @@ bool Model::ready_products(std::string& err) {
     for (const Layer* Lp : all)
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
+    bool has_ptq = false;
     for (const Linear* l : ls) {
+        if (l->type == kTypePtq1_0) { has_ptq = true; continue; }
         if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
         if (!prefill::mmq::fits(l->type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
@@ -636,6 +660,7 @@ bool Model::ready_products(std::string& err) {
         }
         prefill::mmq::load(l->type, l->rows);
     }
+    if (has_ptq) kernels::ptq1_0::warmup();
     if (g.attn_layers() > 0) kernels::gqa_warmup();
     return true;
 }
@@ -646,11 +671,15 @@ bool Model::ensure_chunk(std::string& err) {
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
     // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
     int rows = kChunk;
+    size_t init_free = 0, init_total = 0;
+    const bool small_vram = (basalt::core::gpu_mem_info(&init_free, &init_total) == cudaSuccess && init_total <= (12ull << 30));
+    const size_t headroom = small_vram ? (128ull << 20) : kChunkHeadroom;
+    if (small_vram && !split && !prompt_split) rows = kMinChunk;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= headroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
@@ -669,7 +698,9 @@ bool Model::ensure_chunk(std::string& err) {
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
-    b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
+    b.xq = pre_arena.take_bytes(std::max({prefill::mmq::q8_bytes(T, (int64_t) widest),
+                                          prefill::fp8::act_bytes(T, (int64_t) widest),
+                                          kernels::ptq1_0::int8_act_bytes((int) T, (int64_t) widest)}));
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
     b.iota = pre_arena.take<int32_t>(T);
@@ -765,12 +796,17 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) {
-    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
+    const int kf = m.o.kv_format();
+    const int mtp_kv = kf == 2 ? 2 : (kf > 0 ? 1 : 0);
+    return (uint64_t) m.n_attn * cell_bytes(m.g, kf) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, mtp_kv) : 0);
 }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const bool small_vram = total_b <= (12ull << 30);
+    const uint64_t graph_spare = small_vram ? (64ull << 20) : (m.o.vision ? (3ull << 29) : (1ull << 30));
+    const uint64_t chunk_need = m.chunk_ready ? 0 : chunk_bytes(m.g, small_vram ? kMinChunk : kChunk);
+    const uint64_t spare = reserve + graph_spare + chunk_need;
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -807,17 +843,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->g = g;
     m->w = w;
     m->o = o;
-    m->rows = window_rows(o.sessions);
+    m->rows = plan_model_rows(o.sessions, o.spec);
     m->batch.set_slots(o.sessions);
     if (const std::string e = g.check(); !e.empty()) {
         err = o.arch + ": " + e;
         return nullptr;
     }
     // the adapter refuses these at its flags; a caller of this stack that skips them gets the reason here, not cells
-    // misread: the write's Hadamard transform and kv4_to_int8 take a head as one transform's width, the format lives in
-    // the int8 buffers, and streamed cells are only ever read as int8
-    if (o.kv_fp4 && (g.head_dim != 256 || !o.kv_int8 || o.kv_resident > 0)) {
-        err = o.arch + ": --kv nvfp4 needs 256-wide heads, the int8 buffers (kv_int8) and every cell on the card (no --kv-resident)";
+    // misread: the write's Hadamard transform takes a head as one transform's width, and the format lives in the int8 buffers
+    if (o.kv_fp4 && (g.head_dim != 256 || !o.kv_int8)) {
+        err = o.arch + ": --kv nvfp4 needs 256-wide heads and the int8 buffers (kv_int8)";
         return nullptr;
     }
     if (o.kv_k8v5 && (g.head_dim != 256 || o.kv_resident > 0)) {
@@ -959,7 +994,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     prefill::mmq::iota(b.iota, m->rows, nullptr);
-    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0) {
+    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0 && !o.kv_fp4) {
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;
@@ -983,19 +1018,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             f.k = (uint16_t*) p;
             f.v = f.k + cells;
         }
-    }
-    if (o.kv_fp4 && g.attn_layers() > 0) {
-        const size_t cells = (size_t) o.max_context * g.n_kv * g.head_dim;
-        void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) o.max_context * cell_bytes(g, 1)) != cudaSuccess) {
-            err = o.arch + ": out of device memory for the NVFP4 cache's prompt copy";
-            return nullptr;
-        }
-        m->owned.push_back(p);
-        m->kv8.k = (int8_t*) p;
-        m->kv8.v = m->kv8.k + cells;
-        m->kv8.ks = (uint16_t*) (m->kv8.v + cells);
-        m->kv8.vs = m->kv8.ks + cells / 64;
     }
     if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
     if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {

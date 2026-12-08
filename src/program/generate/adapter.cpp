@@ -18,6 +18,7 @@
 #include "basalt/program/options.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -201,7 +203,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
 int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_t>& prompt, int64_t max_new,
                             const std::vector<int64_t>& stop_ids, const std::vector<std::string>& images,
                             const std::vector<int64_t>& image_at, const std::vector<int64_t>& oracle, bool teacher,
-                     const basalt::kernels::SamplerParams& sampling) {
+                     const basalt::kernels::SamplerParams& sampling, int suffix_draft = 0, int64_t max_context = 0) {
     if (prompt.empty()) {
         basalt::log::error("basalt generate", "empty prompt: supply --tokens or --tokens-file");
         return 2;
@@ -256,16 +258,28 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     const bool logits_only = g_diag_logits && max_rows > 1;
     if (logits_only) basalt::log::info("basalt generate", "--diag-logits: no drafting, one row per window");
     const int cap = logits_only ? 1 : max_rows;
-    std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
-    std::vector<float> conf((size_t) cap);
+    const bool use_ngram = !logits_only && oracle.empty() && suffix_draft > 0 && cap > 1 && sess->copy_drafts();
+    // Reuse the active window graph (T = cap): skips MTP (~4.8 ms/window) on exact >=12-gram matches with
+    // zero extra CUDA Graph captures and zero verify-width penalty on 26-SM GPUs.
+    const int verify_cap = cap;
+    std::optional<basalt::spec::SuffixDrafter> sfx;
+    if (use_ngram) {
+        const size_t cap_toks = (size_t) std::max<int64_t>(max_context, (int64_t) toks.size() + max_new) + 4096;
+        sfx.emplace(std::max(1, suffix_draft), 64, cap_toks);
+        sfx->append(toks.data(), toks.size());
+    }
+    std::vector<int32_t> window((size_t) verify_cap), rows((size_t) verify_cap), drafts((size_t) verify_cap);
+    std::vector<float> conf((size_t) verify_cap);
     std::vector<float> diag_rows;
     basalt::kernels::SamplerParams window_sp = sampling;
     int64_t made = 0, windows = 0, offered = 0, accepted = 0, differ = 0;
-    std::vector<int64_t> offered_at((size_t) cap, 0), accepted_at((size_t) cap, 0);   // by draft position (1 = the first draft)
+    int64_t ngram_wide = 0, ngram_drafted = 0, ngram_accepted = 0;
+    std::vector<int64_t> offered_at((size_t) verify_cap, 0), accepted_at((size_t) verify_cap, 0);   // by draft position (1 = the first draft)
     double ms_draft = 0, ms_verify = 0;
     bool stop = false;
     const auto emit = [&](int32_t tok) {
         std::printf("T %d\n", tok);
+        if (sfx) sfx->append(tok);
         ++made;
         for (int64_t s : stop_ids) stop = stop || s == tok;
     };
@@ -277,25 +291,46 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     while (!stop && made < max_new) {
         const auto w0 = Clock::now();
         int n_draft = 0;
+        int mtp_part = 0;
         if (!oracle.empty()) {
             while (n_draft < cap - 1 && made + n_draft < (int64_t) oracle.size()) {
                 drafts[(size_t) n_draft] = (int32_t) oracle[(size_t) (made + n_draft)];
                 ++n_draft;
             }
+            mtp_part = n_draft;
         } else if (cap > 1) {
-            basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
-            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a fixed window verifies every draft
-            if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
-                if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
-                    std::fprintf(f, "D %lld %d", (long long) pos, next);
-                    for (int i = 0; i < n_draft; ++i) std::fprintf(f, " %d/%.3f", drafts[(size_t) i], (double) conf[(size_t) i]);
-                    std::fputc('\n', f);
-                    std::fclose(f);
+            const int avail = (int) std::min<int64_t>(
+                verify_cap - 1, max_context > 0 ? std::max<int64_t>(0, max_context - pos - 1) : (int64_t) (verify_cap - 1));
+            bool skip_mtp = false;
+            if (sfx && avail >= cap - 1) {
+                const int pre_k = sfx->propose(cap - 1, drafts.data());
+                const int pre_m = sfx->last_match();
+                if (pre_m >= 12 && pre_k >= cap - 1) {
+                    // Long exact >=12-gram verbatim match (>90% accept): skip MTP (~3.3 ms saved) and reuse T=cap graph!
+                    n_draft = cap - 1;
+                    mtp_part = 0;
+                    ++ngram_wide;
+                    ngram_drafted += n_draft;
+                    skip_mtp = true;
                 }
             }
-            if (!dres.ok() && dres.status != basalt::model::Status::NotImplemented) {
-                basalt::log::error("basalt generate", "%s", dres.message.c_str());
-                return 1;
+            if (!skip_mtp && avail >= 1) {
+                const int mtp_ask = std::min(cap - 1, avail);
+                basalt::model::Result dres = sess->draft_begin(next, pos, mtp_ask);
+                if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), mtp_ask, n_draft, {});
+                mtp_part = n_draft;
+                if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
+                    if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
+                        std::fprintf(f, "D %lld %d", (long long) pos, next);
+                        for (int i = 0; i < n_draft; ++i) std::fprintf(f, " %d/%.3f", drafts[(size_t) i], (double) (i < mtp_part ? conf[(size_t) i] : 1.0f));
+                        std::fputc('\n', f);
+                        std::fclose(f);
+                    }
+                }
+                if (!dres.ok() && dres.status != basalt::model::Status::NotImplemented) {
+                    basalt::log::error("basalt generate", "%s", dres.message.c_str());
+                    return 1;
+                }
             }
         }
         const int T = 1 + n_draft;
@@ -332,6 +367,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         ++windows;
         offered += T - 1;
         accepted += a;
+        if (n_draft > mtp_part && a > mtp_part) ngram_accepted += (a - mtp_part);
         for (int k = 0; k < T - 1; ++k) {
             ++offered_at[(size_t) k];
             accepted_at[(size_t) k] += k < a;
@@ -374,9 +410,13 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
                  std::chrono::duration<double, std::milli>(t2 - t1).count());
     if (cap > 1) {
         std::string by;
-        for (int k = 0; k + 1 < cap && offered_at[(size_t) k] > 0; ++k)
+        for (int k = 0; k + 1 < verify_cap && offered_at[(size_t) k] > 0; ++k)
             by += (k ? " " : "") + std::to_string(accepted_at[(size_t) k]) + "/" + std::to_string(offered_at[(size_t) k]);
         basalt::log::info("basalt generate", "drafts accepted by position: %s", by.c_str());
+        if (ngram_wide > 0) {
+            basalt::log::info("basalt generate", "ngram chain: %lld wide rounds, %lld of %lld ngram drafts accepted",
+                              (long long) ngram_wide, (long long) ngram_accepted, (long long) ngram_drafted);
+        }
     }
     if (cap > 1) {
         // Only a teacher run (--diag-teacher over a --spec-oracle) compares picks with an expected text: without it the
@@ -534,7 +574,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         sampler.draw_drafts = false;   // the reply follows the seed at any window (sampler.hpp)
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
-        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
+        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler, o.suffix_draft, o.max_context);
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }

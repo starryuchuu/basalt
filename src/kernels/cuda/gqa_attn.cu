@@ -81,6 +81,7 @@ struct DevDecSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
     int64_t cap = 0;
+    int64_t window = 0;
 };
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
@@ -97,6 +98,7 @@ __device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r
 __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     Range r;
     r.cap = s.cap;
+    r.window = s.window;
     r.pos_dev = s.meta->pos0 + k;
     r.tree_mask = s.meta->tree_mask[k];
     return r;
@@ -1213,7 +1215,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
 }
 
 
-template <int W, bool Split, class IO = float>
+template <int W, bool Split, class IO = float, bool F4 = false>
 __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restrict__ q, int n_head, int n_kv, int pos0,
                                                               int T, IO* __restrict__ out, KvInt8 q8,
                                                               float* __restrict__ part_rows, float2* __restrict__ part_stats,
@@ -1265,34 +1267,119 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
     }
 
     // a key tile: 256-byte K and V rows per cell (the cache interleaves the KV heads), cells past the block's last
-    // visible one zero-filled so masked columns stay finite
-    const auto issue_tile = [&](int kb) {
-        unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
-        int8_t* k_s = reinterpret_cast<int8_t*>(base);
-        int8_t* v_s = k_s + I8_TILE;
-        uint16_t* ks_s = reinterpret_cast<uint16_t*>(v_s + I8_TILE);
-        uint16_t* vs_s = ks_s + I8BC * G4;
-        const int valid = min(I8BC, max_qabs + 1 - kb * I8BC);
+    // visible one zero-filled so masked columns stay finite.
+    // For F4: split into fetch_f4 (burst-issues all PCIe/GDDR7 loads into registers to overlap with the current
+    // tile's MMA) and commit_f4 (dequantizes + requantizes to swizzled INT8 SMEM with hoisted 1/scale multiply).
+    constexpr int kF4NI = F4 ? (I8_TILE / 16 / Threads) : 1;
+    uint2 f4_cdk[kF4NI], f4_cdv[kF4NI];
+    uint8_t f4_sk[kF4NI], f4_sv[kF4NI];
+    unsigned f4_ok = 0;
+
+    const auto fetch_f4 = [&](int kb) {
+        if constexpr (F4) {
+            constexpr int GH = HD / 16;
+            const int valid = min(I8BC, max_qabs + 1 - kb * I8BC);
+            f4_ok = 0;
 #pragma unroll
-        for (int i = 0; i < I8_TILE / 16 / Threads; ++i) {
-            const int chunk = tid + i * Threads;
-            const int key = chunk >> 4, c = chunk & 15;
-            const bool ok = key < valid;
-            int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
-            const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            const int dst = key * HD + ((c ^ (key & 7)) << 4);
-            cp16(k_s + dst, kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
-            cp16(v_s + dst, kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
+            for (int i = 0; i < kF4NI; ++i) {
+                const int chunk = tid + i * Threads;
+                const int key = chunk >> 4, c = chunk & 15;
+                if (key < valid) {
+                    int64_t cell = (int64_t) kb * I8BC + key;
+                    const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
+                    f4_cdk[i] = *reinterpret_cast<const uint2*>(
+                        kv_head(reinterpret_cast<const uint8_t*>(c8.k), c8.cs, cell, n_kv, kvh, HD / 2) + c * 8);
+                    f4_cdv[i] = *reinterpret_cast<const uint2*>(
+                        kv_head(reinterpret_cast<const uint8_t*>(c8.v), c8.cs, cell, n_kv, kvh, HD / 2) + c * 8);
+                    f4_sk[i] = kv_head(reinterpret_cast<const uint8_t*>(c8.ks), c8.cs, cell, n_kv, kvh, GH)[c];
+                    f4_sv[i] = kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, cell, n_kv, kvh, GH)[c];
+                    f4_ok |= 1u << i;
+                }
+            }
         }
-        if (tid < 2 * I8BC) {
-            const int key = tid & (I8BC - 1);
-            const bool ok = key < valid;
-            int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
-            const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
-            else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
+    };
+
+    const auto commit_f4 = [&](int kb) {
+        if constexpr (F4) {
+            unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
+            int8_t* k_s = reinterpret_cast<int8_t*>(base);
+            int8_t* v_s = k_s + I8_TILE;
+            uint16_t* ks_s = reinterpret_cast<uint16_t*>(v_s + I8_TILE);
+            uint16_t* vs_s = ks_s + I8BC * G4;
+#pragma unroll
+            for (int i = 0; i < kF4NI; ++i) {
+                const int chunk = tid + i * Threads;
+                const int key = chunk >> 4, c = chunk & 15;
+                const bool ok = (f4_ok >> i) & 1u;
+                const int dst = key * HD + ((c ^ (key & 7)) << 4);
+#pragma unroll
+                for (int tv = 0; tv < 2; ++tv) {
+                    float x[16], a = 0.0f;
+                    if (ok) {
+                        const uint2 cd = tv ? f4_cdv[i] : f4_cdk[i];
+                        const float s = kv4_e4m3_value(tv ? f4_sv[i] : f4_sk[i]) * 16384.0f;
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            const uint32_t w = j < 8 ? cd.x : cd.y;
+                            x[j] = kv4_e2m1_value14((w >> (4 * (j & 7))) & 15u) * s;
+                            a = fmaxf(a, fabsf(x[j]));
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) x[j] = 0.0f;
+                    }
+                    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+                    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+                    const __half hh = __float2half_rn(a * (1.0f / 127.0f));
+                    const float sc = __half2float(hh);
+                    const float inv_sc = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                    uint32_t q4[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint32_t w = 0;
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int32_t qi = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, x[4 * j + e] * inv_sc)));
+                            w |= ((uint32_t) qi & 0xffu) << (8 * e);
+                        }
+                        q4[j] = w;
+                    }
+                    *reinterpret_cast<uint4*>((tv ? v_s : k_s) + dst) = make_uint4(q4[0], q4[1], q4[2], q4[3]);
+                    if ((c & 3) == 0) (tv ? vs_s : ks_s)[key * G4 + (c >> 2)] = __half_as_ushort(hh);
+                }
+            }
         }
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const auto issue_tile = [&](int kb) {
+        if constexpr (!F4) {
+            unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
+            int8_t* k_s = reinterpret_cast<int8_t*>(base);
+            int8_t* v_s = k_s + I8_TILE;
+            uint16_t* ks_s = reinterpret_cast<uint16_t*>(v_s + I8_TILE);
+            uint16_t* vs_s = ks_s + I8BC * G4;
+            const int valid = min(I8BC, max_qabs + 1 - kb * I8BC);
+#pragma unroll
+            for (int i = 0; i < I8_TILE / 16 / Threads; ++i) {
+                const int chunk = tid + i * Threads;
+                const int key = chunk >> 4, c = chunk & 15;
+                const bool ok = key < valid;
+                int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
+                const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
+                const int dst = key * HD + ((c ^ (key & 7)) << 4);
+                cp16(k_s + dst, kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
+                cp16(v_s + dst, kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
+            }
+            if (tid < 2 * I8BC) {
+                const int key = tid & (I8BC - 1);
+                const bool ok = key < valid;
+                int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
+                const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
+                if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
+                else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
     };
 
     const int a_mat = lane >> 3, a_rin = lane & 7;
@@ -1313,14 +1400,24 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
         for (int p = 0; p < 2; ++p) acc[b][p][0] = acc[b][p][1] = acc[b][p][2] = acc[b][p][3] = 0.0f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
-    if (kb_begin < kb_end) issue_tile(kb_begin);
+    if (kb_begin < kb_end) {
+        if constexpr (F4) {
+            fetch_f4(kb_begin);
+            commit_f4(kb_begin);
+        } else {
+            issue_tile(kb_begin);
+        }
+    }
 #pragma unroll 1
     for (int kb = kb_begin; kb < kb_end; ++kb) {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        if constexpr (!F4) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();   // tile kb is in, and every warp is done with the other stage
-        if (kb + 1 < kb_end) issue_tile(kb + 1);
+        if (kb + 1 < kb_end) {
+            if constexpr (F4) fetch_f4(kb + 1);   // overlap next tile's PCIe/GDDR7 reads with tile kb's MMA
+            else issue_tile(kb + 1);
+        }
         const int k0 = kb * I8BC;
-        if (!warp_active || k0 > warp_max_qabs) continue;
+        if (warp_active && k0 <= warp_max_qabs) {
         const unsigned char* base = smem_raw + Br * HD + (kb & 1) * I8_STAGE;
         const int8_t* k_s = reinterpret_cast<const int8_t*>(base);
         const int8_t* v_s = k_s + I8_TILE;
@@ -1473,6 +1570,10 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 o[3] = fmaf(o[3], al1, step1 * (float) od[3]);
             }
         }
+        }   // end if (warp_active && k0 <= warp_max_qabs)
+        if constexpr (F4) {
+            if (kb + 1 < kb_end) commit_f4(kb + 1);
+        }
     }
 
     l0 = quad_sum(l0);
@@ -1529,13 +1630,13 @@ int opt_in_device() {
     return dev;
 }
 
-template <int W, bool Split, class IO = float>
+template <int W, bool Split, class IO = float, bool F4 = false>
 void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* out, KvInt8 q8, int splits,
                       float* scratch, cudaStream_t st, KvFar far_kv) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO>, cudaFuncAttributeMaxDynamicSharedMemorySize, i8_smem<W>()) !=
+        if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO, F4>, cudaFuncAttributeMaxDynamicSharedMemorySize, i8_smem<W>()) !=
             cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
@@ -1545,7 +1646,7 @@ void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* ou
     float* rows = scratch;
     float2* stats = reinterpret_cast<float2*>(scratch + (size_t) splits * T * n_head * HD);
     const dim3 grid((unsigned) ((T + W * 16 - 1) / (W * 16)), (unsigned) n_head, (unsigned) splits);
-    prompt_i8_kernel<W, Split, IO><<<grid, W * 32, i8_smem<W>(), st>>>(q, n_head, n_kv, pos0, T, out, q8, rows, stats, far_kv);
+    prompt_i8_kernel<W, Split, IO, F4><<<grid, W * 32, i8_smem<W>(), st>>>(q, n_head, n_kv, pos0, T, out, q8, rows, stats, far_kv);
     if (Split) {
         check("gqa_prompt_attn");
         prompt_i8_merge_kernel<IO><<<dim3((unsigned) T, (unsigned) n_head), HD, 0, st>>>(rows, stats, n_head, T, splits, out);
@@ -1623,7 +1724,7 @@ struct I8Plan {
     int warps = 8, splits = 1;
 };
 std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
-I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
+I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats, bool has_far = false) {
     constexpr int kMaxSplits = 8;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
     if (dev < 0) cudaGetDevice(&dev);
@@ -1632,7 +1733,8 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
     const auto waves = [&](int64_t blocks) { return (double) ((blocks + sms - 1) / sms); };
     const double keys = (double) cells;
     I8Plan best{4, 1};
-    double best_cost = waves((T + 63) / 64 * n_head) * 0.8 * keys;
+    // When reading streamed far_kv over PCIe, W=8 (256 threads/CTA) hides PCIe round-trip latency ~2x better than W=4.
+    double best_cost = waves((T + 63) / 64 * n_head) * (has_far ? 1.05 : 0.8) * keys;
     const int64_t blocks = (T + 127) / 128 * n_head;
     for (int s = 1; s <= kMaxSplits; ++s) {
         if (s > 1 && gqa_prompt_split_floats(T, n_head, s) > split_floats) break;
@@ -1705,27 +1807,37 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask) {
+                     const uint32_t* tree_mask, int64_t ring_cap) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
+    const bool ringed = ring_cap > 32 && ring_cap < max_cells;
     Range r;
     r.pos0 = pos0;
-    r.cap = max_cells;
+    r.cap = ringed ? ring_cap : max_cells;
+    // Leave a 16-cell guard band so multi-row writes (T <= 16) never overwrite cells read by row 0 at wraparound.
+    r.window = ringed ? (ring_cap - 16) : 0;
     r.pos_dev = pos_dev;
     r.tree_mask = tree_mask;
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    if (r.window > 0 && !pos_dev) {
+        const int64_t lo = std::max<int64_t>(0, pos0 - r.window + 1);
+        r.base = (int) (lo / CHUNK);
+    }
+    const int n_chunks = r.window > 0 ? (int) ((r.window + CHUNK - 1) / CHUNK) + 2
+                                      : (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
                        far_kv);
 }
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
-                          int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16) {
+                          int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16,
+                          int64_t ring_cap) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX) {
         basalt::log::error("basalt", "gqa_decode_attn_segs: invalid arguments");
         std::exit(1);
     }
+    const bool ringed = ring_cap > 32 && ring_cap < max_cells;
     DecSegs d;
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
@@ -1740,11 +1852,17 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
         d.q8[k] = g.q8;
         d.far_kv[k] = g.far_kv;
         d.r[k].pos0 = g.pos0;
-        d.r[k].cap = max_cells;
+        d.r[k].cap = ringed ? ring_cap : max_cells;
+        d.r[k].window = ringed ? (ring_cap - 16) : 0;
         d.r[k].pos_dev = g.pos_dev;
         d.r[k].tree_mask = g.tree_mask;
+        if (d.r[k].window > 0 && !g.pos_dev) {
+            const int64_t lo = std::max<int64_t>(0, g.pos0 - d.r[k].window + 1);
+            d.r[k].base = (int) (lo / CHUNK);
+        }
     }
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const int n_chunks = ringed ? (int) ((ring_cap - 16 + CHUNK - 1) / CHUNK) + 2
+                                : (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
@@ -1765,16 +1883,19 @@ int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, 
 
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl, int64_t ring_cap) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
         n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const bool ringed = ring_cap > 32 && ring_cap < max_cells;
+    const int64_t cap = ringed ? ring_cap : max_cells;
+    const int64_t win = ringed ? (ring_cap - 16) : 0;
+    const int n_chunks = ringed ? (int) ((win + CHUNK - 1) / CHUNK) + 2 : (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
     const float scale = 1.4426950408889634f / sqrtf(256.0f);
-    const DevDecSegs segs{meta, kv, kv_stride, max_cells};
+    const DevDecSegs segs{meta, kv, kv_stride, cap, win};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
@@ -1898,8 +2019,8 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
     if (T <= 0) return;
-    if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
-        basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
+    if (!q8.k || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
+        basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8/nvfp4 cache and a supported head layout");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -1909,10 +2030,17 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
         launch_prompt_k8v5(qb, q8, n_head, n_kv, pos0, T, ob, st);
         return;
     }
-    const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
-    if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
-    else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
-    else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    const bool has_far = far_kv.at > 0 && pos0 + T > far_kv.at;
+    const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0, has_far);
+    if (q8.fp4) {
+        if (p.warps == 4) launch_prompt_i8<4, false, __nv_bfloat16, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else if (p.splits == 1) launch_prompt_i8<8, false, __nv_bfloat16, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else launch_prompt_i8<8, true, __nv_bfloat16, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    } else {
+        if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    }
     check("gqa_prompt_attn_bf16");
 }
 
@@ -1920,18 +2048,25 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
                      KvFar far_kv) {
     if (T <= 0) return;
-    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
-        basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
+    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX) {
+        basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
-        const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
-        if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
-        else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
-        else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        const bool has_far = far_kv.at > 0 && pos0 + T > far_kv.at;
+        const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0, has_far);
+        if (q8.fp4) {
+            if (p.warps == 4) launch_prompt_i8<4, false, float, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else if (p.splits == 1) launch_prompt_i8<8, false, float, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else launch_prompt_i8<8, true, float, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        } else {
+            if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        }
     } else {
         static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
         const int dev = opt_in_device();

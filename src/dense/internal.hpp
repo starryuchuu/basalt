@@ -26,7 +26,9 @@ namespace basalt::dense {
 constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
-constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
+constexpr int64_t kMtpVocab = 65536;      // default ASCII/English prefix rows for the MTP drafter's head
+constexpr int64_t kMtpCjkVocab = 155648;  // extended prefix covering full English + code + Chinese/CJK vocabulary
+constexpr int64_t kMtpTailVocab = 512;    // trailing rows covering special/control/tool-call/thinking tokens
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
@@ -34,6 +36,7 @@ constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: th
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
+constexpr int kTypePtq1_0 = 143;       // PrismML PTQ1_0 ternary (1.75 bpw, g128, kernels/ptq1_0.hpp)
 
 /// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
 /// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
@@ -248,7 +251,7 @@ struct PeerStateDeleter {
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
 inline int64_t mtp_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
+    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes || hd.type == kTypePtq1_0) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
 }
 
 struct SessionState {
@@ -282,11 +285,16 @@ struct SessionState {
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
-    // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
+    // the drafter (null without one): its KV (FP16, INT8, or NVFP4), the last window's normed hidden rows, and the row waiting for the
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;
+    kernels::KvInt8 mtp_kq;
+    bool has_mtp() const { return mtp_kc != nullptr || mtp_kq.k != nullptr; }
     float *hid = nullptr, *tail = nullptr, *chain = nullptr;   // chain: [2][n_embd]
     float* lp = nullptr;                         // the drafter's picks [kWindow][kLogprobStride]
+    float* mtp_host_lp = nullptr;                // mapped host [kWindow * 2] {(id_bits, logp)} for zero-DMA MTP readout
+    float* mtp_dev_lp = nullptr;                 // device-mapped alias of mtp_host_lp
+    int64_t mtp_nv = kMtpVocab;                  // active base prefix rows scored by MTP on PTQ1_0 heads (adapts to CJK/multilingual)
     int32_t* win_tok = nullptr;                  // the last window's tokens (device)
     int64_t tail_cell = -1;
     int32_t tail_pos3[3] = {};                   // 3D M-RoPE coordinates of tail_cell
@@ -351,19 +359,21 @@ bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens,
 /// `paced`: decode windows run beside it (PrefillRequest::beside): its layers go out a few at a time, at most two slices in
 /// flight, and none while model::beside_yield() is set.
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
-                   const int32_t* pos3, std::string& err, bool paced = false);
+                   const int32_t* pos3, std::string& err, bool paced = false, bool skip_mtp = false);
 /// A prompt chunk in phases (forward_chunk runs them in turn).  chunk_start: the bounds (host [2], null: {0, T}) and
 /// positions, then the input rows into the BF16 residual (token embeddings, or `rows`; neither: the caller places it).
 void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
-                 const int32_t* bounds = nullptr);
+                 const int32_t* bounds = nullptr, bool skip_mtp = false);
 /// Layers [l0, l1) of the chunk in m.cs; with `taps`, the block drafter's features of its target layers in the range
 /// into cs.dacc (the first target layer's written, the later ones' added).  The last layer's rows are made in full when
 /// something reads them (`read_last`, a drafter), else only its cells.
-void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last = false);
+void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last = false,
+                  bool skip_mtp = false);
 /// The block drafter's feature projection j of the rows in cs.x into cs.dacc (j == 0 writes it, later ones add).
 void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j);
 /// After the last layer: the block drafter's context from cs.dacc, or the MTP history.
-bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3 = nullptr);
+bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3 = nullptr,
+                  bool skip_mtp = false);
 /// The block drafter's context cells at positions pos .. pos + n - 1 from n rows of features `dacc` (device).
 void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64_t pos);
 

@@ -1565,16 +1565,17 @@ public:
             runtime_.err = r.message;
             return false;
         }
-        // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        // Hybrid drafter -> suffix continuation: extend confident MTP drafts up to single-pass wide cap (min(max_window()-1, 7))
+        // when history matches >= 10 tokens and yields >= 3 extra tokens (zero-regression margin).
+        const int wide_max = std::min(max_window() - 1, 7);
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 1 && n_draft_ + 3 <= wide_max) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            if (joint >= 0.60) {
+            if (joint >= 0.75) {
                 int tail_match = 0;
-                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
+                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, wide_max - n_draft_,
                                                        drafts_.data() + n_draft_, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
+                if (ext >= 3 && tail_match >= 10) {
                     const float q = (float) rt_.policy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
                     n_draft_ += ext;

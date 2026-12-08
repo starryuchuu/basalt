@@ -97,7 +97,16 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // the far cells of one layer, carved from the host block (device-mapped: the same address on the card)
     const auto far_view = [&](kernels::KvFar& f) {
         f.at = near_cells;
-        if (m.o.kv_int8) {
+        if (m.o.kv_fp4) {
+            const size_t c_bytes = kernels::kv_code_bytes(n_far, true);
+            const size_t s_bytes = kernels::kv_scale_bytes(n_far, true);
+            f.q8.fp4 = true;
+            f.q8.k = (int8_t*) host;
+            f.q8.v = (int8_t*) (host + c_bytes);
+            f.q8.ks = (uint16_t*) (host + 2 * c_bytes);
+            f.q8.vs = (uint16_t*) (host + 2 * c_bytes + s_bytes);
+            host += 2 * c_bytes + 2 * s_bytes;
+        } else if (m.o.kv_int8) {
             f.q8.k = (int8_t*) host;
             f.q8.v = f.q8.k + n_far;
             f.q8.ks = (uint16_t*) (f.q8.v + n_far);
@@ -123,7 +132,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                                        kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
             else per.insert(per.end(), {kv_row * 2, kv_row * 2});
         }
-        if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        if (mtp) {
+            if (m.o.kv_quantized()) {
+                const bool mf4 = m.o.kv_fp4;
+                per.insert(per.end(), {kernels::kv_code_bytes(kv_row, mf4), kernels::kv_code_bytes(kv_row, mf4),
+                                       kernels::kv_scale_bytes(kv_row, mf4), kernels::kv_scale_bytes(kv_row, mf4)});
+            } else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        }
         if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
@@ -162,8 +177,20 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        const uint64_t mtp_cap = (m.o.kv_resident > 0 && m.o.max_context > 16384) ? 16384ull : (uint64_t) m.o.max_context;
+        if (m.o.kv_quantized()) {
+            const bool mf4 = m.o.kv_fp4;
+            st.mtp_kq.fp4 = mf4;
+            st.mtp_kq.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.cs = st.pooled.stride();
+            st.mtp_kc = st.mtp_vc = nullptr;
+        } else {
+            st.mtp_kc = (uint16_t*) cache(kv_row * 2, mtp_cap);
+            st.mtp_vc = (uint16_t*) cache(kv_row * 2, mtp_cap);
+        }
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -171,6 +198,18 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the drafter's buffers do not fit the session's arena";
+            return false;
+        }
+        if (cudaHostAlloc((void**) &st.mtp_host_lp, (size_t) kWindow * 2 * sizeof(float),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &st.mtp_dev_lp, st.mtp_host_lp, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (st.mtp_host_lp) {
+                cudaFreeHost(st.mtp_host_lp);
+                st.mtp_host_lp = nullptr;
+            }
+            st.mtp_dev_lp = nullptr;
+            err = m.o.arch + ": out of page-locked memory for the drafter";
             return false;
         }
     }
@@ -215,13 +254,22 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     return cudaStreamSynchronize(st.stream) == cudaSuccess;
 }
 
-// The session's own window graphs gone (captured again on their next run, at the same addresses).
-void drop_graphs(SessionState& st) {
+// Drop only the MTP drafter's step graphs (when its adaptive vocab slice grows or resets).
+void drop_mtp_graphs(SessionState& st) {
+    bool any = false;
+    for (cudaGraphExec_t e : st.mtp_wg) any = any || e != nullptr;
+    if (!any) return;
+    if (st.stream) (void) cudaStreamSynchronize(st.stream);
     for (cudaGraphExec_t& e : st.mtp_wg)
         if (e) {
             cudaGraphExecDestroy(e);
             e = nullptr;
         }
+}
+
+// The session's own window graphs gone (captured again on their next run, at the same addresses).
+void drop_graphs(SessionState& st) {
+    drop_mtp_graphs(st);
     for (auto& per_buffer : st.wg)
         for (cudaGraphExec_t& e : per_buffer)
             if (e) {
@@ -254,6 +302,11 @@ void free_state(SessionState& st) {
     if (st.fork) cudaEventDestroy(st.fork);
     if (st.join) cudaEventDestroy(st.join);
     if (st.far_host) cudaFreeHost(st.far_host);
+    if (st.mtp_host_lp) {
+        cudaFreeHost(st.mtp_host_lp);
+        st.mtp_host_lp = nullptr;
+        st.mtp_dev_lp = nullptr;
+    }
 }
 
 namespace {
@@ -281,6 +334,30 @@ public:
         }
         lp_scratch_.resize(1);
         return true;
+    }
+
+    // Expand the session's MTP head slice when CJK ([98304, kMtpCjkVocab)) or wider multilingual tokens appear,
+    // ignoring trailing special/control tokens (>= n_vocab - kMtpTailVocab) already scored by the 2-matrix head.
+    void observe_vocab(const int32_t* toks, int n) {
+        if (!drafter_ || m_.w.head.type != kTypePtq1_0 || m_.mtp_head.w != nullptr || toks == nullptr || n <= 0) return;
+        const int64_t full_nv = g_.n_vocab;
+        if (st_.mtp_nv >= full_nv || full_nv <= kMtpVocab + kMtpTailVocab) return;
+        const int64_t tail_r0 = full_nv - kMtpTailVocab;
+        int64_t want = st_.mtp_nv;
+        for (int i = 0; i < n; ++i) {
+            const int64_t t = toks[i];
+            if (t < 98304 || t >= tail_r0) continue;
+            if (t < kMtpCjkVocab && kMtpCjkVocab + kMtpTailVocab < full_nv) {
+                want = std::max(want, kMtpCjkVocab);
+            } else {
+                want = full_nv;
+                break;
+            }
+        }
+        if (want > st_.mtp_nv) {
+            st_.mtp_nv = want;
+            drop_mtp_graphs(st_);
+        }
     }
 
     int max_window() const override {
@@ -326,11 +403,11 @@ public:
             return {};
         }
         if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
+        lp_on_host_ = false;
+        stream_synced_ = false;
         if (Result s = settle(pos); !s.ok()) return s;
-        if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
-        // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
-        if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-        return {};
+        observe_vocab(&anchor, 1);
+        return draft_chain(anchor, pos, n, st_.stream);
     }
 
     // The MTP chain of n drafts after `anchor` (the token at `pos`), queued on `s`.
@@ -342,15 +419,29 @@ public:
         cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
         const float* hid = st_.tail;
         const int32_t* tok = st_.win_tok;
+        int done = 0;
+        float cum_logp = 0.0f;
+        volatile const float* host_lp = st_.mtp_host_lp;
         for (int k = 0; k < n; ++k) {
             float* out = st_.chain + (size_t) (k & 1) * g_.n_embd;
             float* lp = st_.lp + (size_t) k * kernels::kLogprobStride;
             if (!mtp_step(m_, st_, k, hid, tok, pos - 1 + k, out, lp, err, k == 0 ? st_.tail_pos3 : nullptr, s)) return fail(err);
+            stream_synced_ = false;
+            done = k + 1;
+            if (host_lp != nullptr && k + 1 < n) {
+                if (cudaStreamSynchronize(s) != cudaSuccess)
+                    return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+                stream_synced_ = true;
+                const float logp = host_lp[2 * k + 1];
+                cum_logp += logp;
+                if (logp < kMtpMinLogP || cum_logp < kMtpMinCumLogP) break;
+            }
             hid = out;
             tok = reinterpret_cast<const int32_t*>(lp + 2);
         }
         st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
-        n_draft_ = n;
+        n_draft_ = done;
+        lp_on_host_ = (host_lp != nullptr && done > 0);
         return {};
     }
 
@@ -402,6 +493,9 @@ public:
         for (int i = 0; i < count; ++i) {
             Session& se = *ss[(size_t) i];
             se.n_draft_ = 0;
+            se.lp_on_host_ = false;
+            se.stream_synced_ = false;
+            se.observe_vocab(&anchors[i], 1);
             if (se.max_window() < 2 || pos[i] < 1 || m_.o.max_context - pos[i] <= 1) continue;
             if (se.st_.tail_cell != pos[i] - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos[i]));
             want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), m_.o.max_context - pos[i] - 1);
@@ -431,8 +525,9 @@ public:
                 r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
                 rows.push_back(r);
             }
-            for (size_t a = 0; a < rows.size(); a += (size_t) kernels::kWindowSegsMax) {
-                const int chunk = (int) std::min<size_t>((size_t) kernels::kWindowSegsMax, rows.size() - a);
+            const size_t step_cap = std::min<size_t>((size_t) m_.rows, (size_t) kernels::kWindowSegsMax);
+            for (size_t a = 0; a < rows.size(); a += step_cap) {
+                const int chunk = (int) std::min<size_t>(step_cap, rows.size() - a);
                 if (!mtp_batch(m_, rows.data() + a, chunk, s0, err)) return fail(err);
             }
         }
@@ -517,7 +612,7 @@ public:
         return {};
     }
 
-    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
         if (block_) {
             if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy) {
                 if (n_draft_ <= 0) {
@@ -572,21 +667,44 @@ public:
             return {};
         }
         if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
-        float h[kWindow * kernels::kLogprobStride];
         n = std::min(n_draft_, max_n);
         if (n <= 0) {
             n = 0;
+            lp_on_host_ = false;
+            stream_synced_ = false;
             return {};
         }
-        if (cudaMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                            st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
-            return fail(m_.o.arch + ": the drafter failed");
-        for (int k = 0; k < n; ++k) {
-            const float* r = h + (size_t) k * kernels::kLogprobStride;
-            int32_t id;
-            std::memcpy(&id, r + 2, sizeof id);
-            ids[k] = id;
-            conf[k] = std::exp(r[3]);
+        if (lp_on_host_ && st_.mtp_host_lp != nullptr) {
+            if (!stream_synced_ && cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                return fail(m_.o.arch + ": the drafter failed");
+            volatile const float* hp = st_.mtp_host_lp;
+            for (int k = 0; k < n; ++k) {
+                const float id_f = hp[2 * k];
+                const float logp = hp[2 * k + 1];
+                int32_t id;
+                std::memcpy(&id, &id_f, sizeof id);
+                ids[k] = id;
+                conf[k] = std::exp(logp);
+            }
+            lp_on_host_ = false;
+            stream_synced_ = false;
+        } else {
+            float h[kWindow * kernels::kLogprobStride];
+            if (cudaMemcpyAsync(h, st_.lp, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
+                                st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                return fail(m_.o.arch + ": the drafter failed");
+            for (int k = 0; k < n; ++k) {
+                const float* r = h + (size_t) k * kernels::kLogprobStride;
+                int32_t id;
+                std::memcpy(&id, r + 2, sizeof id);
+                ids[k] = id;
+                conf[k] = std::exp(r[3]);
+            }
+        }
+        if (need) {
+            int keep = 0;
+            while (keep < n && need(conf, keep, n)) ++keep;
+            n = keep;
         }
         return {};
     }
@@ -597,6 +715,7 @@ public:
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
         const int T = r.n_tokens;
+        observe_vocab(r.tokens, T);
         const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
         bool branch_tree = false;
         if (use_tree)
@@ -749,6 +868,7 @@ public:
         }
         pend_pos_ = r.pos;
         pend_T_ = T;
+        observe_vocab(h_picks_, T);
         if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
         if (r.next_token) *r.next_token = h_picks_[T - 1];
         return {};
@@ -758,7 +878,7 @@ public:
     // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
     // (no drafts, and a one-row window writes its state in place, so no state commit either)
     int round_rows(int slots) const override {
-        if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
+        if (g_.moe_experts == 0) return std::min(m_.rows, slots >= kOneRowSlots ? slots : kRoundRows);
         return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
     }
 
@@ -838,6 +958,7 @@ protected:
         }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
+            se.observe_vocab(v.reqs[i].tokens, v.reqs[i].n_tokens);
             if (se.drafter_)
                 cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
         }
@@ -967,6 +1088,7 @@ public:
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
         if (Result s = settle(r.pos); !s.ok()) return s;
+        observe_vocab(r.tokens, r.n_tokens);
         if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
             std::string err;
             if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return fail(err);
@@ -995,6 +1117,7 @@ public:
         st_.stream = ps;
         std::vector<int32_t> pos3;
         if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
+        const int64_t mtp_cap = mtp_is_ring() ? 16384 : 0;
         for (int at = 0; at < r.n_tokens;) {
             // the canonical chunk grid: a chunk ends at the next multiple of the chunk of the absolute position, or at the end of
             // the read, so a prompt's chunks are the same however its reads are cut (a resumed read, a batch admission's)
@@ -1002,8 +1125,12 @@ public:
             const int n = (int) std::min<int64_t>(m_.chunk - p % m_.chunk, r.n_tokens - at);
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
+            // When MTP uses a 16K ring buffer, prefix chunks >= 16K+16 tokens before the end of the prompt will be
+            // completely overwritten before decode starts: skip layer-last FFN/attention & mtp_chunk (bitwise identical).
+            const int64_t after_chunk = (int64_t) (r.n_tokens - (at + n)) + std::max<int64_t>(0, r.rows_after);
+            const bool skip_mtp = mtp_cap > 0 && after_chunk >= mtp_cap + 16;
             std::string err;
-            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
+            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside, skip_mtp)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
             at += n;
             if (r.progress) r.progress(at);
@@ -1076,11 +1203,20 @@ public:
     // conversation's.
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
+    bool mtp_is_ring() const { return drafter_ && m_.o.kv_resident > 0 && m_.o.max_context > 16384; }
+    size_t mtp_ring_bytes() const {
+        if (!mtp_is_ring()) return 0;
+        const size_t kv_row = (size_t) g_.n_kv * g_.head_dim;
+        const size_t per = m_.o.kv_quantized()
+            ? 2 * (kernels::kv_code_bytes(kv_row, m_.o.kv_fp4) + kernels::kv_scale_bytes(kv_row, m_.o.kv_fp4))
+            : 2 * kv_row * sizeof(uint16_t);
+        return 16384ull * per;
+    }
     size_t running_bytes() const override {
         size_t ng = (size_t) m_.n_gdn;
         for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
         return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
-               (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
+               (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0) + mtp_ring_bytes();
     }
 
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
@@ -1096,6 +1232,21 @@ public:
         s.regions.clear();
         if (const size_t n = (size_t) m_.n_gdn * st_.gdn_floats * 4) s.regions.push_back({st_.gdn, n});
         if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
+        if (mtp_is_ring()) {
+            const size_t kv_row = (size_t) g_.n_kv * g_.head_dim;
+            if (m_.o.kv_quantized()) {
+                const size_t cb = 16384ull * kernels::kv_code_bytes(kv_row, m_.o.kv_fp4);
+                const size_t sb = 16384ull * kernels::kv_scale_bytes(kv_row, m_.o.kv_fp4);
+                s.regions.push_back({st_.mtp_kq.k, cb});
+                s.regions.push_back({st_.mtp_kq.v, cb});
+                s.regions.push_back({st_.mtp_kq.ks, sb});
+                s.regions.push_back({st_.mtp_kq.vs, sb});
+            } else {
+                const size_t fb = 16384ull * kv_row * sizeof(uint16_t);
+                s.regions.push_back({st_.mtp_kc, fb});
+                s.regions.push_back({st_.mtp_vc, fb});
+            }
+        }
         if (block_)
             for (size_t l = 0; l < st_.dk.size(); ++l) {
                 s.regions.push_back({st_.dk[l], block_ring_bytes()});
@@ -1209,7 +1360,11 @@ public:
         const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                           : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
                                          : 2 * row_bytes(false);
-        return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
+        const size_t mtp_row = m_.o.kv_quantized() ? 2 * (kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, m_.o.kv_fp4) +
+                                                          kernels::kv_scale_bytes((size_t) g_.n_kv * g_.head_dim, m_.o.kv_fp4))
+                                                   : 2 * row_bytes(false);
+        const bool mtp_in_cells = drafter_ && !mtp_is_ring();
+        return (size_t) positions * (kv_layers() * main + (mtp_in_cells ? mtp_row : 0));
     }
 
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
@@ -1226,33 +1381,39 @@ public:
                        (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
-        for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
+        const bool mtp_in_cells = drafter_ && !mtp_is_ring();
+        for (size_t i = 0; i < kv_layers() + (mtp_in_cells ? 1 : 0); ++i) {
             const bool mtp = i == kv_layers();
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
             cs_now = ls.pooled.stride();
-            const bool quant = !mtp && m_.o.kv_quantized();
+            const bool quant = m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
+            const bool mf4 = m_.o.kv_fp4;
+            const size_t mq_row = kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, mf4);
+            const size_t cur_q_row = mtp ? mq_row : q_row();
+            const size_t cur_v_row = mtp ? mq_row : v_row();
+            const size_t cur_q_per_s = mtp ? (mf4 ? 8 : 32) : q_per_scale();
             core::ConversationKv k;
-            k.format = quant ? (k5 ? 4 : q_format()) : 1;
+            k.format = quant ? (mtp ? (mf4 ? 3 : 2) : (k5 ? 4 : q_format())) : 1;
             k.cells = positions;
             k.heads = g_.n_kv;
             k.head_dim = g_.head_dim;
             k.page_size = 1;
-            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-            const size_t row_one = quant ? q_row() : row_bytes(false);
+            const size_t rows = (size_t) positions * (quant ? cur_q_row : row_bytes(false));
+            const size_t vrows = (size_t) positions * (quant ? cur_v_row : row_bytes(false));
+            const size_t row_one = quant ? cur_q_row : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
             const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? cur_v_row : row_bytes(false));
             bool ok;
             if (quant) {
-                const kernels::KvInt8& q = ls.kq[j];
-                ok = down(q.k, f.q8.k, split, k.k, rows, q_row()) && down(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
+                const kernels::KvInt8& q = mtp ? st_.mtp_kq : ls.kq[j];
+                ok = down(q.k, f.q8.k, split, k.k, rows, cur_q_row) && down(q.v, f.q8.v, vsplit, k.v, vrows, cur_v_row);
                 if (ok && !k5)
-                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
-                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
+                    ok = down(q.ks, f.q8.ks, split / cur_q_per_s, k.k_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s) &&
+                         down(q.vs, f.q8.vs, split / cur_q_per_s, k.v_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s);
             } else {
                 ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
                      down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
@@ -1265,7 +1426,8 @@ public:
 
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-        if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
+        const bool mtp_in_cells = drafter_ && !mtp_is_ring();
+        if (kv.size() != kv_layers() + (mtp_in_cells ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
         if (Result b = kv_back(positions); !b.ok()) return b;
         int64_t cs_now = 0;
@@ -1282,24 +1444,29 @@ public:
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
             cs_now = ls.pooled.stride();
-            const bool quant = !mtp && m_.o.kv_quantized();
+            const bool quant = m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
+            const bool mf4 = m_.o.kv_fp4;
+            const size_t mq_row = kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, mf4);
+            const size_t cur_q_row = mtp ? mq_row : q_row();
+            const size_t cur_v_row = mtp ? mq_row : v_row();
+            const size_t cur_q_per_s = mtp ? (mf4 ? 8 : 32) : q_per_scale();
             const core::ConversationKv& k = kv[i];
-            if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
+            if (k.format != (quant ? (mtp ? (mf4 ? 3 : 2) : (k5 ? 4 : q_format())) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
                 return fail(m_.o.arch + ": a parked conversation has other caches");
-            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-            const size_t row_one = quant ? q_row() : row_bytes(false);
+            const size_t rows = (size_t) positions * (quant ? cur_q_row : row_bytes(false));
+            const size_t vrows = (size_t) positions * (quant ? cur_v_row : row_bytes(false));
+            const size_t row_one = quant ? cur_q_row : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
             const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? cur_v_row : row_bytes(false));
             bool ok;
             if (quant) {
-                const kernels::KvInt8& q = ls.kq[j];
-                ok = up(q.k, f.q8.k, split, k.k, rows, q_row()) && up(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
+                const kernels::KvInt8& q = mtp ? st_.mtp_kq : ls.kq[j];
+                ok = up(q.k, f.q8.k, split, k.k, rows, cur_q_row) && up(q.v, f.q8.v, vsplit, k.v, vrows, cur_v_row);
                 if (ok && !k5)
-                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
-                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
+                    ok = up(q.ks, f.q8.ks, split / cur_q_per_s, k.k_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s) &&
+                         up(q.vs, f.q8.vs, split / cur_q_per_s, k.v_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s);
             } else {
                 ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
                      up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
@@ -1307,6 +1474,11 @@ public:
             if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
         }
         pend_T_ = 0;
+        return {};
+    }
+
+    Result set_history(const int32_t* tokens, int64_t n) override {
+        if (tokens != nullptr && n > 0) observe_vocab(tokens, (int) std::min<int64_t>(n, 1ll << 30));
         return {};
     }
 
@@ -1436,6 +1608,12 @@ private:
             st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = 0;
             st_.dctx_from = 0;
             wide_ = false;
+            lp_on_host_ = false;
+            stream_synced_ = false;
+            if (st_.mtp_nv != kMtpVocab) {
+                st_.mtp_nv = kMtpVocab;
+                drop_mtp_graphs(st_);
+            }
             st_.alt_ready = false;
             st_.state_written = false;
             if (m_.n_gdn &&
@@ -1627,11 +1805,15 @@ private:
     static constexpr int kHistoryCap = 4096;
     static constexpr int kOneRowSlots = 16;
     static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
+    static constexpr float kMtpMinLogP = -0.7985077f;      // ln(0.45)
+    static constexpr float kMtpMinCumLogP = -1.3862944f;   // ln(0.25)
     Model& m_;
     const Geometry& g_;
     SessionState st_;
     int32_t* h_picks_ = nullptr;
     bool drafter_ = false, block_ = false;
+    bool lp_on_host_ = false;
+    bool stream_synced_ = false;
     int n_draft_ = 0;
     kernels::DraftTree h_dtree_{};
     bool has_tree_ = false;

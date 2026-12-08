@@ -80,13 +80,16 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
 uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
 
-// Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
+// Whether the load places tensor `name` on a card: the layers [lo, hi), Hadamard sign vectors on every card, and with
+// lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
+    if (name.starts_with("prism.hadamard.signs.")) return true;
     if (name.starts_with("blk.")) {
         const int il = std::atoi(name.c_str() + 4);
         return il >= lo && il < hi;
     }
-    return lo == 0 && (name.starts_with("output") || (o.drafter == dense::Drafter::Block && name.starts_with("dflash.")) ||
+    return lo == 0 && (name.starts_with("output") ||
+                       (o.drafter == dense::Drafter::Block && name.starts_with("dflash.")) ||
                        (o.drafter == dense::Drafter::Mtp && name.starts_with("mtp.")));
 }
 
@@ -260,8 +263,22 @@ private:
         const int H = g.n_embd;
         // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
         // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
-        const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
-        if (!te) return false;
+        const TensorInfo* te = nullptr;
+        {
+            auto it = tensors_.find("token_embd.weight");
+            if (it == tensors_.end()) {
+                err = "qwen35: the pack has no token_embd.weight";
+                return false;
+            }
+            const int te_type = (int) it->second.type;
+            if (te_type != kTypeBf16 && te_type != kTypePtq1_0) {
+                err = "qwen35: token_embd.weight must be BF16 or PTQ1_0";
+                return false;
+            }
+            te = need(gg, "token_embd.weight", te_type, (int64_t) H * g.n_vocab, err);
+            if (!te) return false;
+            w.embd_type = te_type;
+        }
         const uint64_t embd_bytes = tensor_payload_bytes(*te);
         core::LoadItem embd_it;
         embd_it.file = plan_file_;
@@ -285,7 +302,7 @@ private:
         embd_ = embd.host;
         embd_dev_id_ = embd.device;
         plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
-        w.embd = static_cast<const uint16_t*>(embd.dev);
+        w.embd = embd.dev;
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         stage_file_ = stage_plan_.file(path);
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
@@ -308,6 +325,22 @@ private:
         }
         // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
         if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
+        // optional PrismML Hadamard sign vectors (F32 [width]) for PTQ1_0 projections & latent embeddings
+        if (const MetaValue* bs = gg.get("prism.hadamard.block_size"); bs && bs->u != 1024) {
+            err = "qwen35: prism.hadamard.block_size must be 1024";
+            return false;
+        }
+        if (const MetaValue* gv = gg.get("prism.hadamard.gdn_v_grouped")) gdn_v_grouped_ = (gv->u != 0);
+        has_hadamard_meta_ = gg.get("prism.hadamard.block_size") != nullptr ||
+                             gg.get("prism.hadamard.sign_widths") != nullptr ||
+                             gg.get("prism.hadamard.sign_values") != nullptr;
+        for (const TensorInfo& t : gg.tensors()) {
+            if (t.name.starts_with("prism.hadamard.signs.")) {
+                sign_tensors_[(int64_t) t.elements()] = t.name;
+                has_hadamard_meta_ = true;
+            }
+        }
+        if (w.embd_type == kTypePtq1_0 && !resolve_hadamard_sign(gg, H, w.embd_signs, err)) return false;
         w.out_norm = floats(gg, "output_norm.weight", H, err);
         if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
         const int AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
@@ -418,7 +451,8 @@ private:
                               "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                               (double) host_b / 1073741824.0);
         const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-        if (need_b + reserve + (512ull << 20) > free_b) {
+        const uint64_t safety_margin = total_b <= (12ull << 30) ? (32ull << 20) : (512ull << 20);
+        if (need_b + reserve + safety_margin > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
                   std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --max-running";
@@ -809,8 +843,35 @@ private:
         return (const uint16_t*) d;
     }
 
-    // `<base>.weight` (Q8_0, NVFP4_PLANES or F8_E4M3, rows x cols) and, for the last two, its tensor scale `<base>.scale`
-    // (F32 [1]; the F8 head's may be F32 [rows], a scale per row)
+    // Resolve (and lazily upload onto the current CUDA device / LoadPlan) the F32[width] Hadamard sign vector.
+    bool resolve_hadamard_sign(const GgufFile& gg, int64_t width, const float*& out, std::string& err) {
+        out = nullptr;
+        auto nit = sign_tensors_.find(width);
+        if (nit == sign_tensors_.end()) {
+            if (has_hadamard_meta_) {
+                err = "qwen35: PTQ1_0 pack is missing prism.hadamard.signs." + std::to_string((long long) width) +
+                      " (convert raw GGUF with tools/convert/bonsai_gguf.py)";
+                return false;
+            }
+            return true;   // unsigned FWHT pack
+        }
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const SignKey key{dev, queue_to_ == &stage_plan_, width};
+        auto hit = hadamard_signs_.find(key);
+        if (hit != hadamard_signs_.end()) {
+            out = hit->second;
+            return true;
+        }
+        const float* p = floats(gg, nit->second, width, err);
+        if (!p) return false;
+        hadamard_signs_[key] = p;
+        out = p;
+        return true;
+    }
+
+    // `<base>.weight` (Q8_0, NVFP4_PLANES, F8_E4M3 or PTQ1_0, rows x cols) and, for NVFP4_PLANES/F8_E4M3, its tensor scale
+    // `<base>.scale` (F32 [1]; the F8 head's may be F32 [rows], a scale per row)
     bool linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err) {
         auto it = tensors_.find(base + ".weight");
         if (it == tensors_.end()) {
@@ -829,6 +890,10 @@ private:
         l.cols = cols;
         l.w = upload(gg, *t, err);
         if (!l.w) return false;
+        if (type == kTypePtq1_0) {
+            if (!resolve_hadamard_sign(gg, cols, l.hadamard_signs, err)) return false;
+            l.gdn_v_perm = gdn_v_grouped_ && base.ends_with(".ssm_out");
+        }
         if (type == kTypeNvfp4Planes || type == kTypeF8) {
             auto sc = tensors_.find(base + ".scale");
             if (type == kTypeF8 && base == "output" && sc != tensors_.end() && (int64_t) sc->second.elements() == rows && rows > 1) {
@@ -855,6 +920,20 @@ private:
     void* embd_dev_ = nullptr;
     int embd_dev_id_ = -1;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    bool gdn_v_grouped_ = false;         // prism.hadamard.gdn_v_grouped
+    bool has_hadamard_meta_ = false;     // prism.hadamard.* present in metadata or tensors
+    std::map<int64_t, std::string> sign_tensors_;   // width -> tensor name
+    struct SignKey {
+        int dev = 0;
+        bool stage = false;
+        int64_t width = 0;
+        bool operator<(const SignKey& o) const {
+            if (dev != o.dev) return dev < o.dev;
+            if (stage != o.stage) return stage < o.stage;
+            return width < o.width;
+        }
+    };
+    std::map<SignKey, const float*> hadamard_signs_;   // (dev, stage, width) -> device F32[width] (+/-1)
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
@@ -927,7 +1006,7 @@ public:
             basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5", o.kv.c_str());
             return 2;
         }
-        if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
+        if (o.kv == "k8v5" && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());
             return 2;
         }
