@@ -33,11 +33,11 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
+    lp_on_host_ = false;
+    stream_synced_ = false;
     if (Result s = settle(pos); !s.ok()) return s;
-    if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
-    // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
-    if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-    return {};
+    observe_vocab(&anchor, 1);
+    return draft_chain(anchor, pos, n, st_.stream);
 }
 
 // The MTP chain of n drafts after `anchor` (the token at `pos`), queued on `s`.
@@ -49,15 +49,29 @@ Result Session::draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s) 
     cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const float* hid = st_.tail;
     const int32_t* tok = st_.win_tok;
+    int done = 0;
+    float cum_logp = 0.0f;
+    volatile const float* host_lp = st_.mtp_host_lp;
     for (int k = 0; k < n; ++k) {
         float* out = st_.chain + (size_t) (k & 1) * g_.n_embd;
         float* lp = st_.lp + (size_t) k * kernels::kLogprobStride;
         if (!mtp_step(m_, st_, k, hid, tok, pos - 1 + k, out, lp, err, k == 0 ? st_.tail_pos3 : nullptr, s)) return fail(err);
+        stream_synced_ = false;
+        done = k + 1;
+        if (host_lp != nullptr && k + 1 < n) {
+            if (cudaStreamSynchronize(s) != cudaSuccess)
+                return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+            stream_synced_ = true;
+            const float logp = host_lp[2 * k + 1];
+            cum_logp += logp;
+            if (logp < kMtpMinLogP || cum_logp < kMtpMinCumLogP) break;
+        }
         hid = out;
         tok = reinterpret_cast<const int32_t*>(lp + 2);
     }
     st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
-    n_draft_ = n;
+    n_draft_ = done;
+    lp_on_host_ = (host_lp != nullptr && done > 0);
     return {};
 }
 
@@ -109,6 +123,9 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
     for (int i = 0; i < count; ++i) {
         Session& se = *ss[(size_t) i];
         se.n_draft_ = 0;
+        se.lp_on_host_ = false;
+        se.stream_synced_ = false;
+        se.observe_vocab(&anchors[i], 1);
         if (se.max_window() < 2 || pos[i] < 1 || m_.o.max_context - pos[i] <= 1) continue;
         if (se.st_.tail_cell != pos[i] - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos[i]));
         want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), m_.o.max_context - pos[i] - 1);
@@ -138,8 +155,9 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
             r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
             rows.push_back(r);
         }
-        for (size_t a = 0; a < rows.size(); a += (size_t) kernels::kWindowSegsMax) {
-            const int chunk = (int) std::min<size_t>((size_t) kernels::kWindowSegsMax, rows.size() - a);
+        const size_t step_cap = std::min<size_t>((size_t) m_.rows, (size_t) kernels::kWindowSegsMax);
+        for (size_t a = 0; a < rows.size(); a += step_cap) {
+            const int chunk = (int) std::min<size_t>(step_cap, rows.size() - a);
             if (!mtp_batch(m_, rows.data() + a, chunk, s0, err)) return fail(err);
         }
     }
@@ -224,7 +242,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     return {};
 }
 
-Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
     if (block_) {
         if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy) {
             if (n_draft_ <= 0) {
@@ -279,21 +297,44 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
-    float h[kWindow * kernels::kLogprobStride];
     n = std::min(n_draft_, max_n);
     if (n <= 0) {
         n = 0;
+        lp_on_host_ = false;
+        stream_synced_ = false;
         return {};
     }
-    if (cudaMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                        st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
-        return fail(m_.o.arch + ": the drafter failed");
-    for (int k = 0; k < n; ++k) {
-        const float* r = h + (size_t) k * kernels::kLogprobStride;
-        int32_t id;
-        std::memcpy(&id, r + 2, sizeof id);
-        ids[k] = id;
-        conf[k] = std::exp(r[3]);
+    if (lp_on_host_ && st_.mtp_host_lp != nullptr) {
+        if (!stream_synced_ && cudaStreamSynchronize(st_.stream) != cudaSuccess)
+            return fail(m_.o.arch + ": the drafter failed");
+        volatile const float* hp = st_.mtp_host_lp;
+        for (int k = 0; k < n; ++k) {
+            const float id_f = hp[2 * k];
+            const float logp = hp[2 * k + 1];
+            int32_t id;
+            std::memcpy(&id, &id_f, sizeof id);
+            ids[k] = id;
+            conf[k] = std::exp(logp);
+        }
+        lp_on_host_ = false;
+        stream_synced_ = false;
+    } else {
+        float h[kWindow * kernels::kLogprobStride];
+        if (cudaMemcpyAsync(h, st_.lp, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
+                            st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
+            return fail(m_.o.arch + ": the drafter failed");
+        for (int k = 0; k < n; ++k) {
+            const float* r = h + (size_t) k * kernels::kLogprobStride;
+            int32_t id;
+            std::memcpy(&id, r + 2, sizeof id);
+            ids[k] = id;
+            conf[k] = std::exp(r[3]);
+        }
+    }
+    if (need) {
+        int keep = 0;
+        while (keep < n && need(conf, keep, n)) ++keep;
+        n = keep;
     }
     return {};
 }

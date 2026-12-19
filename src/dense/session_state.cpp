@@ -18,6 +18,21 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     s.regions.clear();
     if (const size_t n = (size_t) m_.n_gdn * st_.gdn_floats * 4) s.regions.push_back({st_.gdn, n});
     if (drafter_) s.regions.push_back({st_.tail, (size_t) g_.n_embd * 4});
+    if (mtp_is_ring()) {
+        const size_t kv_row = (size_t) g_.n_kv * g_.head_dim;
+        if (m_.o.kv_quantized()) {
+            const size_t cb = 16384ull * kernels::kv_code_bytes(kv_row, m_.o.kv_fp4);
+            const size_t sb = 16384ull * kernels::kv_scale_bytes(kv_row, m_.o.kv_fp4);
+            s.regions.push_back({st_.mtp_kq.k, cb});
+            s.regions.push_back({st_.mtp_kq.v, cb});
+            s.regions.push_back({st_.mtp_kq.ks, sb});
+            s.regions.push_back({st_.mtp_kq.vs, sb});
+        } else {
+            const size_t fb = 16384ull * kv_row * sizeof(uint16_t);
+            s.regions.push_back({st_.mtp_kc, fb});
+            s.regions.push_back({st_.mtp_vc, fb});
+        }
+    }
     if (block_)
         for (size_t l = 0; l < st_.dk.size(); ++l) {
             s.regions.push_back({st_.dk[l], block_ring_bytes()});
@@ -126,7 +141,11 @@ size_t Session::cells_bytes(int64_t positions) const {
     const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                       : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
                                      : 2 * row_bytes(false);
-    return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
+    const size_t mtp_row = m_.o.kv_quantized() ? 2 * (kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, m_.o.kv_fp4) +
+                                                      kernels::kv_scale_bytes((size_t) g_.n_kv * g_.head_dim, m_.o.kv_fp4))
+                                               : 2 * row_bytes(false);
+    const bool mtp_in_cells = drafter_ && !mtp_is_ring();
+    return (size_t) positions * (kv_layers() * main + (mtp_in_cells ? mtp_row : 0));
 }
 
 Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -143,33 +162,39 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
                    (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
         });
     };
-    for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
+    const bool mtp_in_cells = drafter_ && !mtp_is_ring();
+    for (size_t i = 0; i < kv_layers() + (mtp_in_cells ? 1 : 0); ++i) {
         const bool mtp = i == kv_layers();
         size_t j = i;
         const SessionState& ls = mtp ? st_ : kv_state(j);
         const core::OnDevice on(ls.dev);
         cs_now = ls.pooled.stride();
-        const bool quant = !mtp && m_.o.kv_quantized();
+        const bool quant = m_.o.kv_quantized();
         const bool k5 = !mtp && m_.o.kv_k8v5;
+        const bool mf4 = m_.o.kv_fp4;
+        const size_t mq_row = kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, mf4);
+        const size_t cur_q_row = mtp ? mq_row : q_row();
+        const size_t cur_v_row = mtp ? mq_row : v_row();
+        const size_t cur_q_per_s = mtp ? (mf4 ? 8 : 32) : q_per_scale();
         core::ConversationKv k;
-        k.format = quant ? (k5 ? 4 : q_format()) : 1;
+        k.format = quant ? (mtp ? (mf4 ? 3 : 2) : (k5 ? 4 : q_format())) : 1;
         k.cells = positions;
         k.heads = g_.n_kv;
         k.head_dim = g_.head_dim;
         k.page_size = 1;
-        const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-        const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-        const size_t row_one = quant ? q_row() : row_bytes(false);
+        const size_t rows = (size_t) positions * (quant ? cur_q_row : row_bytes(false));
+        const size_t vrows = (size_t) positions * (quant ? cur_v_row : row_bytes(false));
+        const size_t row_one = quant ? cur_q_row : row_bytes(false);
         const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
         const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-        const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+        const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? cur_v_row : row_bytes(false));
         bool ok;
         if (quant) {
-            const kernels::KvInt8& q = ls.kq[j];
-            ok = down(q.k, f.q8.k, split, k.k, rows, q_row()) && down(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
+            const kernels::KvInt8& q = mtp ? st_.mtp_kq : ls.kq[j];
+            ok = down(q.k, f.q8.k, split, k.k, rows, cur_q_row) && down(q.v, f.q8.v, vsplit, k.v, vrows, cur_v_row);
             if (ok && !k5)
-                ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
-                     down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
+                ok = down(q.ks, f.q8.ks, split / cur_q_per_s, k.k_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s) &&
+                     down(q.vs, f.q8.vs, split / cur_q_per_s, k.v_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s);
         } else {
             ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
                  down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
@@ -182,7 +207,8 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!join_commit() || !sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-    if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
+    const bool mtp_in_cells = drafter_ && !mtp_is_ring();
+    if (kv.size() != kv_layers() + (mtp_in_cells ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
     if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
     if (Result b = kv_back(positions); !b.ok()) return b;
     int64_t cs_now = 0;
@@ -199,24 +225,29 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
         const SessionState& ls = mtp ? st_ : kv_state(j);
         const core::OnDevice on(ls.dev);
         cs_now = ls.pooled.stride();
-        const bool quant = !mtp && m_.o.kv_quantized();
+        const bool quant = m_.o.kv_quantized();
         const bool k5 = !mtp && m_.o.kv_k8v5;
+        const bool mf4 = m_.o.kv_fp4;
+        const size_t mq_row = kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, mf4);
+        const size_t cur_q_row = mtp ? mq_row : q_row();
+        const size_t cur_v_row = mtp ? mq_row : v_row();
+        const size_t cur_q_per_s = mtp ? (mf4 ? 8 : 32) : q_per_scale();
         const core::ConversationKv& k = kv[i];
-        if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
+        if (k.format != (quant ? (mtp ? (mf4 ? 3 : 2) : (k5 ? 4 : q_format())) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
             return fail(m_.o.arch + ": a parked conversation has other caches");
-        const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-        const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-        const size_t row_one = quant ? q_row() : row_bytes(false);
+        const size_t rows = (size_t) positions * (quant ? cur_q_row : row_bytes(false));
+        const size_t vrows = (size_t) positions * (quant ? cur_v_row : row_bytes(false));
+        const size_t row_one = quant ? cur_q_row : row_bytes(false);
         const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
         const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-        const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+        const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? cur_v_row : row_bytes(false));
         bool ok;
         if (quant) {
-            const kernels::KvInt8& q = ls.kq[j];
-            ok = up(q.k, f.q8.k, split, k.k, rows, q_row()) && up(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
+            const kernels::KvInt8& q = mtp ? st_.mtp_kq : ls.kq[j];
+            ok = up(q.k, f.q8.k, split, k.k, rows, cur_q_row) && up(q.v, f.q8.v, vsplit, k.v, vrows, cur_v_row);
             if (ok && !k5)
-                ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
-                     up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
+                ok = up(q.ks, f.q8.ks, split / cur_q_per_s, k.k_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s) &&
+                     up(q.vs, f.q8.vs, split / cur_q_per_s, k.v_scale, rows / cur_q_per_s, cur_q_row / cur_q_per_s);
         } else {
             ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
                  up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));

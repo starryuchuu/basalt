@@ -189,7 +189,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     const Geometry& g = m.g;
     const int T = kChunk, H = g.n_embd;
     constexpr int S = Stage::kSlots;
-    if (n <= 2 * T || st.mtp_kc != nullptr || pos + n > L.max_context) return false;
+    if (n <= 2 * T || st.has_mtp() || pos + n > L.max_context) return false;
     const int l0 = L.lo;
     if (!m.ensure_chunk(err)) return false;
     const bool block = m.o.drafter == Drafter::Block;

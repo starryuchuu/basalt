@@ -5,7 +5,7 @@
 namespace basalt::dense {
 
 void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
-                 const int32_t* bounds) {
+                 const int32_t* bounds, bool skip_mtp) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const cudaStream_t s = st.stream;
@@ -17,24 +17,31 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     // the chunk's input rows in FP32 (tmp), then the BF16 residual (the BF16 embedding rows exactly)
     if (rows != nullptr) {
         cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
+        kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     } else {
         cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        const bool need_emb_f32 = st.has_mtp() && !skip_mtp;
+        if (m.w.embd_type == kTypePtq1_0) {
+            kernels::ptq1_0::embed_rows(m.w.embd, b.tok, T, H, m.w.embd_signs, need_emb_f32 ? b.tmp : nullptr, residual(b), s);
+        } else {
+            kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+            kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
+        }
     }
-    kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
-    if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (st.has_mtp() && !skip_mtp) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
 
-void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last) {
+void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last,
+                  bool skip_mtp) {
     const Geometry& g = m.g;
     const Weights& w = m.w;
     const cudaStream_t s = st.stream;
     // A chunk gives no logits (a prompt's last token runs as a decode window), so the last layer's rows are read only by
-    // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
-    // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
-    // is not run.
-    const bool last_read = read_last || st.mtp_kc != nullptr ||
+    // a drafter: the MTP history takes every row's final hidden state (unless overwritten in its 16K ring), a block drafter
+    // the rows of its target layers. When neither reads them, the last layer leaves only what the session keeps: an attention
+    // layer its cells; its FFN is not run.
+    const bool last_read = read_last || (st.has_mtp() && !skip_mtp) ||
                            (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
                                         taps->target_layers.end());
     // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile
@@ -105,7 +112,7 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
                                   st.dv.data(), pos, st.dctx_cap, s);
 }
 
-bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3) {
+bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3, bool skip_mtp) {
     const Geometry& g = m.g;
     const Weights& w = m.w;
     ChunkScratch& b = m.cs;
@@ -113,7 +120,11 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
     const int H = g.n_embd;
     if (m.o.drafter == Drafter::Block) block_ctx_chunk(m, st, b.dacc, T, pos);   // the chunk's rows become its context
     if (!cuda_ok("dense chunk", err)) return false;
-    if (st.mtp_kc == nullptr) return true;
+    if (!st.has_mtp()) return true;
+    if (skip_mtp) {
+        st.tail_cell = -1;   // this chunk's cells will be fully overwritten in the 16K MTP ring before decode
+        return true;
+    }
     // the drafter's pairs (main's normed row at cell c, the input row at c + 1): the waiting tail first
     kernels::rms_norm_rows(residual(b), w.out_norm, b.hn + H, T, H, g.eps, s);
     const bool tail = st.tail_cell == pos - 1 && pos > 0;
@@ -149,13 +160,13 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
 }
 
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
-                   const int32_t* pos3, std::string& err, bool paced) {
+                   const int32_t* pos3, std::string& err, bool paced, bool skip_mtp) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
-    chunk_start(m, st, tokens, rows, T, pos3);
+    chunk_start(m, st, tokens, rows, T, pos3, nullptr, skip_mtp);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     if (!paced) {
-        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);
+        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps, false, skip_mtp);
     } else {
         constexpr int kSlice = 2;   // layers a slice launches
         for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
@@ -163,11 +174,11 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
             // the slice's share of the step budget: its rows times its part of the layers
             const int64_t cost = ((int64_t) T * std::min(kSlice, m.g.n_layers - l0) + m.g.n_layers - 1) / m.g.n_layers;
             model::beside_take(cost);
-            chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps);
+            chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps, false, skip_mtp);
             cudaEventRecord(m.pace[i % 2], st.stream);
         }
     }
-    return chunk_finish(m, st, T, pos, err, pos3);
+    return chunk_finish(m, st, T, pos, err, pos3, skip_mtp);
 }
 
 bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::string& err) {

@@ -63,6 +63,7 @@ struct DevDecSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
     int64_t cap = 0;
+    int64_t window = 0;
 };
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
@@ -79,6 +80,7 @@ __device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r
 __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     Range r;
     r.cap = s.cap;
+    r.window = s.window;
     r.pos_dev = s.meta->pos0 + k;
     r.tree_mask = s.meta->tree_mask[k];
     return r;

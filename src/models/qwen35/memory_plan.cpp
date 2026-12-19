@@ -157,7 +157,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
-    } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights); !why.empty()) {
+    } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights,
+                                                c.total <= (12ull << 30) ? (32ull << 20) : (512ull << 20)); !why.empty()) {
         p.why = why;
     } else if (o.kv_pool) {
         // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside

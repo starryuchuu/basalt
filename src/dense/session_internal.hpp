@@ -42,6 +42,7 @@ inline bool sync_chain(const SessionState& st) {
 using namespace session_detail;
 
 // The session's own window graphs gone (session.cpp).
+void drop_mtp_graphs(SessionState& st);
 void drop_graphs(SessionState& st);
 
 class Session final : public model::BatchSession {
@@ -56,6 +57,7 @@ public:
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
+    void observe_vocab(const int32_t* toks, int n);
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp
@@ -64,7 +66,7 @@ public:
     Result draft_batch_mtp(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                        int count) override;
-    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     // session_decode.cpp
     Result decode_window(const model::DecodeRequest& r) override;
 
@@ -114,6 +116,15 @@ public:
     // conversation's.
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
+    bool mtp_is_ring() const { return drafter_ && m_.o.kv_resident > 0 && m_.o.max_context > 16384; }
+    size_t mtp_ring_bytes() const {
+        if (!mtp_is_ring()) return 0;
+        const size_t kv_row = (size_t) g_.n_kv * g_.head_dim;
+        const size_t per = m_.o.kv_quantized()
+            ? 2 * (kernels::kv_code_bytes(kv_row, m_.o.kv_fp4) + kernels::kv_scale_bytes(kv_row, m_.o.kv_fp4))
+            : 2 * kv_row * sizeof(uint16_t);
+        return 16384ull * per;
+    }
     size_t running_bytes() const override;
     // session_state.cpp
     Result running_state(int64_t pos, bool save, core::RunningState& s) override;
@@ -139,6 +150,10 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    Result set_history(const int32_t* tokens, int64_t n) override {
+        if (tokens != nullptr && n > 0) observe_vocab(tokens, (int) std::min<int64_t>(n, 1ll << 30));
+        return {};
+    }
     Result set_logit_bias(const float* bias) override;
     // session_decode.cpp
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -182,11 +197,15 @@ private:
     static constexpr int kHistoryCap = 4096;
     static constexpr int kOneRowSlots = 16;
     static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
+    static constexpr float kMtpMinLogP = -0.7985077f;      // ln(0.45)
+    static constexpr float kMtpMinCumLogP = -1.3862944f;   // ln(0.25)
     Model& m_;
     const Geometry& g_;
     SessionState st_;
     int32_t* h_picks_ = nullptr;
     bool drafter_ = false, block_ = false;
+    bool lp_on_host_ = false;
+    bool stream_synced_ = false;
     int n_draft_ = 0;
     kernels::DraftTree h_dtree_{};
     bool has_tree_ = false;

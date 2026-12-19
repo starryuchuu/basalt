@@ -10,6 +10,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
+    observe_vocab(r.tokens, T);
     const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     bool branch_tree = false;
     if (use_tree)
@@ -162,6 +163,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     pend_pos_ = r.pos;
     pend_T_ = T;
+    observe_vocab(h_picks_, T);
     if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
     if (r.next_token) *r.next_token = h_picks_[T - 1];
     return {};
@@ -170,7 +172,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
 // (no drafts, and a one-row window writes its state in place, so no state commit either)
 int Session::round_rows(int slots) const {
-    if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
+    if (g_.moe_experts == 0) return std::min(m_.rows, slots >= kOneRowSlots ? slots : kRoundRows);
     return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 
@@ -235,6 +237,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     }
     for (int i = 0; i < v.n; ++i) {
         Session& se = *static_cast<Session*>(v.ss[i]);
+        se.observe_vocab(v.reqs[i].tokens, v.reqs[i].n_tokens);
         if (se.drafter_)
             cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
     }
@@ -451,6 +454,12 @@ Result Session::settle(int64_t pos, bool defer) {
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = 0;
         st_.dctx_from = 0;
         wide_ = false;
+        lp_on_host_ = false;
+        stream_synced_ = false;
+        if (st_.mtp_nv != kMtpVocab) {
+            st_.mtp_nv = kMtpVocab;
+            drop_mtp_graphs(st_);
+        }
         st_.alt_ready = false;
         st_.state_written = false;
         if (m_.n_gdn &&

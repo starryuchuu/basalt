@@ -16,8 +16,8 @@ int batch_max_n_bucket(int max_n) {
 void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
-    const int H = g.n_embd, C = g.conv_channels();
-    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
+    const int C = g.conv_channels();
+    const void* xq = wnorm_lin(m, b.x, L.attn_norm, b.xn, L.qkv, rows, g.eps, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.qkv = b.rq;
     a.single_in_place = true;   // a one-row segment's state goes straight back (stage_batch marks its session)
@@ -44,7 +44,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
                                        b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
     }
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact_lin(m, b.y, L.out, rows, s), b.x, rows, s);
 }
 
 }  // namespace
@@ -54,7 +54,7 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
     for (int k = 0; k < S; ++k) max_n = std::max(max_n, segs[k].T);
     uint64_t need_xn = 0;
     if (m.lb == 0) {
-        bool xn = !on_wg(m.wd.head.type);
+        bool xn = !on_wg(m.wd.head.type) && m.wd.head.type != kTypePtq1_0;
         for (int k = 0; k < S && !xn; ++k) xn = segs[k].st->hid != nullptr;
         need_xn = xn ? 1u : 0u;
     }
@@ -97,9 +97,9 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             win_ffn(m, L, rows, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
-        bool need_xn = !on_wg(w.head.type);
+        bool need_xn = !on_wg(w.head.type) && w.head.type != kTypePtq1_0;
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
-        prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        prod(m, w.head, wnorm_lin(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head, rows, g.eps, s), b.hl, rows, s);
     }
 }
 

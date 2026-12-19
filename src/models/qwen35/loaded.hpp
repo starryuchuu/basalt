@@ -81,6 +81,7 @@ private:
     void queue(const GgufFile& gg, const TensorInfo& t, void* dst);
     const float* floats(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err);
     const uint16_t* bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err);
+    bool resolve_hadamard_sign(const GgufFile& gg, int64_t width, const float*& out, std::string& err);
     bool linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err);
 
     model::ModelDesc desc_;
@@ -97,6 +98,20 @@ private:
     void* embd_dev_ = nullptr;
     int embd_dev_id_ = -1;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    bool gdn_v_grouped_ = false;         // prism.hadamard.gdn_v_grouped
+    bool has_hadamard_meta_ = false;     // prism.hadamard.* present in metadata or tensors
+    std::map<int64_t, std::string> sign_tensors_;   // width -> tensor name
+    struct SignKey {
+        int dev = 0;
+        bool stage = false;
+        int64_t width = 0;
+        bool operator<(const SignKey& o) const {
+            if (dev != o.dev) return dev < o.dev;
+            if (stage != o.stage) return stage < o.stage;
+            return width < o.width;
+        }
+    };
+    std::map<SignKey, const float*> hadamard_signs_;   // (dev, stage, width) -> device F32[width] (+/-1)
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass

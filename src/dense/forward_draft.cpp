@@ -171,10 +171,11 @@ bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok,
         text_positions(p3, n, c0, st.rope_delta);
         cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     }
-    chunk_act(m, cat, d.fc.type, 2 * H, n, s);
+    chunk_act_lin(m, cat, d.fc, n, s);
     gemm(m, d.fc, b.tmp, n, s);
     kernels::to_bf16(b.tmp, residual(b), (int64_t) n * H, s);   // the chunk path's residual is BF16
-    chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true);
+    const int64_t mtp_cap = (m.o.kv_resident > 0 && m.o.max_context > 16384) ? 16384 : 0;
+    chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true, {}, mtp_cap);
     return cuda_ok("drafter history", err);
 }
 
@@ -190,38 +191,75 @@ void mtp_upload(Model& m, SessionState& st, int n, int64_t c0, const int32_t* po
     cudaMemcpyAsync(b.pos, pos3 ? pos3 : p3.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
 }
 
+// Score MTP head rows [0..base_nv) (+ trailing special tokens [rows-kMtpTailVocab..rows) on PTQ1_0 heads)
+// and run row_logprobs + tail ID remap + optional zero-DMA mapped host mirror.
+void mtp_score_head(Model& m, const Linear& hd, int64_t req_nv, const void* hq, int rows, int lp_row0, int lp_rows,
+                    const int32_t* tok, float* lp_out, float* host_lp, cudaStream_t s) {
+    WindowScratch& b = m.ws;
+    if (hd.type == kTypePtq1_0) {
+        const int64_t base_nv = std::clamp<int64_t>(req_nv > 0 ? req_nv : kMtpVocab, 1, hd.rows);
+        if (base_nv + kMtpTailVocab < hd.rows) {
+            const int64_t tail_r0 = hd.rows - kMtpTailVocab;
+            const int64_t total_nv = base_nv + kMtpTailVocab;
+            const size_t row_bytes = kernels::ptq1_0::weight_bytes(1, hd.cols);
+            kernels::ptq1_0::Call c{};
+            c.K = hd.cols;
+            c.n = 2;
+            c.epi = kernels::ptq1_0::Epilogue::Store;
+            c.m[0] = {hd.w, base_nv, b.hl, nullptr, total_nv};
+            c.m[1] = {(const uint8_t*) hd.w + (size_t) tail_r0 * row_bytes, kMtpTailVocab, b.hl + base_nv, nullptr, total_nv};
+            kernels::ptq1_0::decode_gemm(c, hq, rows, s);
+            kernels::row_logprobs(b.hl + (size_t) lp_row0 * total_nv, lp_rows, (int) total_nv, tok, 1, lp_out, b.lp_scratch, s);
+            kernels::ptq1_0::finalize_mtp_logprobs(lp_out, lp_rows, kernels::kLogprobStride,
+                                                   (int32_t) base_nv, (int32_t) (tail_r0 - base_nv), host_lp, s);
+            return;
+        }
+        kernels::ptq1_0::Call c{};
+        c.K = hd.cols;
+        c.n = 1;
+        c.epi = kernels::ptq1_0::Epilogue::Store;
+        c.m[0] = {hd.w, hd.rows, b.hl, nullptr, hd.rows};
+        kernels::ptq1_0::decode_gemm(c, hq, rows, s);
+        kernels::row_logprobs(b.hl + (size_t) lp_row0 * hd.rows, lp_rows, (int) hd.rows, tok, 1, lp_out, b.lp_scratch, s);
+        if (host_lp) kernels::ptq1_0::finalize_mtp_logprobs(lp_out, lp_rows, kernels::kLogprobStride, 0, 0, host_lp, s);
+        return;
+    }
+    const int64_t nv = mtp_vocab(m);
+    if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
+        wg::Call c = wcall(hd);
+        c.m[0] = wmat(hd, b.hl);
+        c.m[0].rows = c.m[0].ld_y = nv;
+        c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
+        wg::gemm(c, hq, rows, m.ws.w8, s);
+    } else {
+        Linear head = hd;
+        head.rows = nv;
+        prod(m, head, hq, b.hl, rows, s);
+    }
+    kernels::row_logprobs(b.hl + (size_t) lp_row0 * nv, lp_rows, (int) nv, tok, 1, lp_out, b.lp_scratch, s);
+    if (host_lp) kernels::ptq1_0::finalize_mtp_logprobs(lp_out, lp_rows, kernels::kLogprobStride, 0, 0, host_lp, s);
+}
+
 // the drafter window's kernels, from device inputs only (the uploads above, `hid` and `tok`)
 void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, int n, int64_t c0, float* out, float* lp_row,
-              cudaStream_t s) {
+              float* host_lp, cudaStream_t s) {
     const Geometry& g = m.g;
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
-    kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, n, H, b.tmp, s);
+    embed_to_f32(m, tok, n, b.tmp, s);
     mtp_input(m, b.tmp, hid, b.cat, n, s);
-    prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
+    prod(m, d.fc, wact_lin(m, b.cat, d.fc, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
-    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st));
+    const int64_t mtp_cap = (m.o.kv_resident > 0 && m.o.max_context > 16384) ? 16384 : 0;
+    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), {}, nullptr, mtp_cap);
     if (out) {
         win_ffn(m, d.layer, n, s);
-        // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
-        const int64_t nv = mtp_vocab(m);
-        const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
-        const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, n, g.eps, s);
-        if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
-            wg::Call c = wcall(hd);
-            c.m[0] = wmat(hd, b.hl);
-            c.m[0].rows = c.m[0].ld_y = nv;
-            c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
-            wg::gemm(c, hq, n, m.ws.w8, s);
-        } else {
-            Linear head = hd;
-            head.rows = nv;
-            prod(m, head, hq, b.hl, n, s);
-        }
-        cudaMemcpyAsync(out, b.xn, (size_t) n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
-        kernels::row_logprobs(b.hl + (size_t) (n - 1) * nv, 1, (int) nv, tok + n - 1, 1, lp_row, b.lp_scratch, s);
+        const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
+        const void* hq = wnorm_lin(m, b.x, d.norm, b.xn, hd, n, g.eps, s);
+        kernels::ptq1_0::copy_f32(out, b.xn, (int64_t) n * H, s);
+        mtp_score_head(m, hd, st.mtp_nv, hq, n, n - 1, 1, tok + n - 1, lp_row, host_lp, s);
     }
 }
 }  // namespace
@@ -235,7 +273,7 @@ bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok
     const cudaStream_t s = stream ? stream : st.stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
     mtp_upload(m, st, n, c0, pos3, s);
-    mtp_body(m, st, hid, tok, n, c0, out, lp_row, s);
+    mtp_body(m, st, hid, tok, n, c0, out, lp_row, nullptr, s);
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("drafter", err);
 }
@@ -267,7 +305,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
-    if (S < 1 || S > kernels::kWindowSegsMax) {
+    if (S < 1 || S > std::min(m.rows, kernels::kWindowSegsMax)) {
         err = "a batched drafter step of " + std::to_string(S) + " rows";
         return false;
     }
@@ -275,8 +313,10 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     // each row's hidden input (b.y holds S rows of n_embd) and token, its rope position and its cell
     std::vector<int32_t> p3((size_t) S * 3);
     std::vector<BatchSeg> segs((size_t) S);
+    int64_t batch_nv = kMtpVocab;
     for (int i = 0; i < S; ++i) {
         const MtpRow& r = rows[i];
+        batch_nv = std::max(batch_nv, r.st->mtp_nv);
         cudaMemcpyAsync(b.y + (size_t) i * H, r.hid, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
         cudaMemcpyAsync(b.tok + i, r.tok, sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
         for (int a = 0; a < 3; ++a) p3[(size_t) i * 3 + a] = r.pos3 ? r.pos3[a] : (int32_t) (r.c0 + r.st->rope_delta);
@@ -289,27 +329,15 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     const int total_tiles = stage_mtp_attn(m, segs.data(), S, ntl, s);
     {   // the rows through the drafter as mtp_body takes one, each row's attention over its own session's cache
         kernels::PdlScope pdl(true, true);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, S, H, b.tmp, s);
+        embed_to_f32(m, b.tok, S, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, S, s);
-        prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, S, s), b.tmp, S, s);
+        prod(m, d.fc, wact_lin(m, b.cat, d.fc, S, s), b.tmp, S, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) S * H, s);
         batch_attn(m, d.layer, -1, S, total_tiles, ntl, s);
         win_ffn(m, d.layer, S, s);
-        const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
-        const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, S, g.eps, s);
-        if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {
-            wg::Call c = wcall(hd);
-            c.m[0] = wmat(hd, b.hl);
-            c.m[0].rows = c.m[0].ld_y = nv;
-            c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
-            wg::gemm(c, hq, S, m.ws.w8, s);
-        } else {
-            Linear head = hd;
-            head.rows = nv;
-            prod(m, head, hq, b.hl, S, s);
-        }
-        kernels::row_logprobs(b.hl, S, (int) nv, b.tok, 1, b.lp, b.lp_scratch, s);
+        const void* hq = wnorm_lin(m, b.x, d.norm, b.xn, hd, S, g.eps, s);
+        mtp_score_head(m, hd, batch_nv, hq, S, 0, S, b.tok, b.lp, nullptr, s);
     }
     for (int i = 0; i < S; ++i) {   // each row's output and pick into its session's chain
         cudaMemcpyAsync(rows[i].out, b.xn + (size_t) i * H, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
@@ -360,9 +388,9 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
     const int total_tiles = stage_mtp_attn(m, segs.data(), (int) segs.size(), ntl, s);
     {   // as mtp_body without an output: the drafter's cells of every row, each segment in its own session's cache
         kernels::PdlScope pdl(true, true);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, rows, H, b.tmp, s);
+        embed_to_f32(m, b.tok, rows, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, rows, s);
-        prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, rows, s), b.tmp, rows, s);
+        prod(m, d.fc, wact_lin(m, b.cat, d.fc, rows, s), b.tmp, rows, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) rows * H, s);
         batch_attn(m, d.layer, -1, rows, total_tiles, ntl, s);
     }
@@ -382,11 +410,12 @@ bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t
         return cuda_ok("drafter", err);
     }
     // the first run goes as launched (kernels load lazily), then the step is captured for the next ones
-    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, s);
+    float* host_lp = st.mtp_dev_lp ? (st.mtp_dev_lp + 2 * k) : nullptr;
+    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, host_lp, s);
     if (!cuda_ok("drafter", err)) return false;
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) return cuda_ok("drafter capture", err);
-    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, s);
+    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, host_lp, s);
     if (cudaStreamEndCapture(s, &graph) != cudaSuccess || cudaGraphInstantiate(&ge, graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         ge = nullptr;

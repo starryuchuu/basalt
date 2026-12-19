@@ -46,27 +46,37 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask) {
+                     const uint32_t* tree_mask, int64_t ring_cap) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
+    const bool ringed = ring_cap > 32 && ring_cap < max_cells;
     Range r;
     r.pos0 = pos0;
-    r.cap = max_cells;
+    r.cap = ringed ? ring_cap : max_cells;
+    // Leave a 16-cell guard band so multi-row writes (T <= 16) never overwrite cells read by row 0 at wraparound.
+    r.window = ringed ? (ring_cap - 16) : 0;
     r.pos_dev = pos_dev;
     r.tree_mask = tree_mask;
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    if (r.window > 0 && !pos_dev) {
+        const int64_t lo = std::max<int64_t>(0, pos0 - r.window + 1);
+        r.base = (int) (lo / CHUNK);
+    }
+    const int n_chunks = r.window > 0 ? (int) ((r.window + CHUNK - 1) / CHUNK) + 2
+                                      : (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
                        far_kv);
 }
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
-                          int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16) {
+                          int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16,
+                          int64_t ring_cap) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX) {
         basalt::log::error("basalt", "gqa_decode_attn_segs: invalid arguments");
         std::exit(1);
     }
+    const bool ringed = ring_cap > 32 && ring_cap < max_cells;
     DecSegs d;
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
@@ -81,11 +91,17 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
         d.q8[k] = g.q8;
         d.far_kv[k] = g.far_kv;
         d.r[k].pos0 = g.pos0;
-        d.r[k].cap = max_cells;
+        d.r[k].cap = ringed ? ring_cap : max_cells;
+        d.r[k].window = ringed ? (ring_cap - 16) : 0;
         d.r[k].pos_dev = g.pos_dev;
         d.r[k].tree_mask = g.tree_mask;
+        if (d.r[k].window > 0 && !g.pos_dev) {
+            const int64_t lo = std::max<int64_t>(0, g.pos0 - d.r[k].window + 1);
+            d.r[k].base = (int) (lo / CHUNK);
+        }
     }
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const int n_chunks = ringed ? (int) ((ring_cap - 16 + CHUNK - 1) / CHUNK) + 2
+                                : (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
@@ -106,16 +122,19 @@ int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, 
 
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl, int64_t ring_cap) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
         n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const bool ringed = ring_cap > 32 && ring_cap < max_cells;
+    const int64_t cap = ringed ? ring_cap : max_cells;
+    const int64_t win = ringed ? (ring_cap - 16) : 0;
+    const int n_chunks = ringed ? (int) ((win + CHUNK - 1) / CHUNK) + 2 : (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
     const float scale = 1.4426950408889634f / sqrtf(256.0f);
-    const DevDecSegs segs{meta, kv, kv_stride, max_cells};
+    const DevDecSegs segs{meta, kv, kv_stride, cap, win};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
@@ -239,8 +258,8 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
     if (T <= 0) return;
-    if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
-        basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
+    if (!q8.k || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
+        basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8/nvfp4 cache and a supported head layout");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -250,10 +269,17 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
         launch_prompt_k8v5(qb, q8, n_head, n_kv, pos0, T, ob, st);
         return;
     }
-    const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
-    if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
-    else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
-    else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    const bool has_far = far_kv.at > 0 && pos0 + T > far_kv.at;
+    const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0, has_far);
+    if (q8.fp4) {
+        if (p.warps == 4) launch_prompt_i8<4, false, __nv_bfloat16, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else if (p.splits == 1) launch_prompt_i8<8, false, __nv_bfloat16, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else launch_prompt_i8<8, true, __nv_bfloat16, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    } else {
+        if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
+        else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
+    }
     check("gqa_prompt_attn_bf16");
 }
 
@@ -261,18 +287,25 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
                      KvFar far_kv) {
     if (T <= 0) return;
-    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
-        basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
+    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX) {
+        basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
-        const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
-        if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
-        else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
-        else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        const bool has_far = far_kv.at > 0 && pos0 + T > far_kv.at;
+        const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0, has_far);
+        if (q8.fp4) {
+            if (p.warps == 4) launch_prompt_i8<4, false, float, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else if (p.splits == 1) launch_prompt_i8<8, false, float, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else launch_prompt_i8<8, true, float, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        } else {
+            if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
+            else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+        }
     } else {
         static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
         const int dev = opt_in_device();

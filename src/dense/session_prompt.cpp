@@ -9,6 +9,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
     if (Result s = settle(r.pos); !s.ok()) return s;
+    observe_vocab(r.tokens, r.n_tokens);
     if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
         std::string err;
         if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return fail(err);
@@ -37,6 +38,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     st_.stream = ps;
     std::vector<int32_t> pos3;
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
+    const int64_t mtp_cap = mtp_is_ring() ? 16384 : 0;
     for (int at = 0; at < r.n_tokens;) {
         // the canonical chunk grid: a chunk ends at the next multiple of the chunk of the absolute position, or at the end of
         // the read, so a prompt's chunks are the same however its reads are cut (a resumed read, a batch admission's)
@@ -44,8 +46,12 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int n = (int) std::min<int64_t>(m_.chunk - p % m_.chunk, r.n_tokens - at);
         pos3.resize((size_t) n * 3);
         for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
+        // When MTP uses a 16K ring buffer, prefix chunks >= 16K+16 tokens before the end of the prompt will be
+        // completely overwritten before decode starts: skip layer-last FFN/attention & mtp_chunk (bitwise identical).
+        const int64_t after_chunk = (int64_t) (r.n_tokens - (at + n)) + std::max<int64_t>(0, r.rows_after);
+        const bool skip_mtp = mtp_cap > 0 && after_chunk >= mtp_cap + 16;
         std::string err;
-        if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
+        if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside, skip_mtp)) return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         at += n;
         if (r.progress) r.progress(at);
@@ -112,7 +118,7 @@ size_t Session::running_bytes() const {
     size_t ng = (size_t) m_.n_gdn;
     for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
     return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
-           (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
+           (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0) + mtp_ring_bytes();
 }
 
 }  // namespace basalt::dense

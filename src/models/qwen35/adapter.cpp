@@ -44,7 +44,7 @@ public:
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
-        if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
+        if (o.kv == "k8v5" && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());
             return 2;
         }

@@ -37,7 +37,7 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
     const bool block = root.o.drafter == Drafter::Block;
     const BlockDrafter* bd = block ? &root.w.dflash : nullptr;
     const bool tap_last = bd && std::find(bd->target_layers.begin(), bd->target_layers.end(), root.g.n_layers - 1) != bd->target_layers.end();
-    const bool mtp = root_st.mtp_kc != nullptr;   // only the main card's session holds the MTP drafter
+    const bool mtp = root_st.has_mtp();   // only the main card's session holds the MTP drafter
     uint8_t* residual = nullptr;
     uint8_t* back = copy_back ? root.split->hand[1] : nullptr;
     Model* card = &root;
@@ -295,14 +295,14 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
             err = m.o.arch + ": a layer-split card's drafter rows did not come back";
             return false;
         }
-        if (st.mtp_kc != nullptr)
+        if (st.has_mtp())
             cudaMemcpyAsync(m.cs.x, L.hand[1], (size_t) T * m.g.n_embd * 2, cudaMemcpyHostToDevice, st.stream);
         return chunk_finish(m, st, T, pos, err, L.pos3 + 4);
     }
     Stage& L = *m.split;
     const Geometry& g = m.g;
     if (!m.ensure_chunk(err)) return false;
-    const bool block = m.o.drafter == Drafter::Block, mtp = st.mtp_kc != nullptr;
+    const bool block = m.o.drafter == Drafter::Block, mtp = st.has_mtp();
     const BlockDrafter& bd = m.w.dflash;
     const SplitHand& h = L.split_hand;
     const size_t bytes = (size_t) T * g.n_embd * 2;

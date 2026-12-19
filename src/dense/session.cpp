@@ -61,7 +61,16 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     // the far cells of one layer, carved from the host block (device-mapped: the same address on the card)
     const auto far_view = [&](kernels::KvFar& f) {
         f.at = near_cells;
-        if (m.o.kv_int8) {
+        if (m.o.kv_fp4) {
+            const size_t c_bytes = kernels::kv_code_bytes(n_far, true);
+            const size_t s_bytes = kernels::kv_scale_bytes(n_far, true);
+            f.q8.fp4 = true;
+            f.q8.k = (int8_t*) host;
+            f.q8.v = (int8_t*) (host + c_bytes);
+            f.q8.ks = (uint16_t*) (host + 2 * c_bytes);
+            f.q8.vs = (uint16_t*) (host + 2 * c_bytes + s_bytes);
+            host += 2 * c_bytes + 2 * s_bytes;
+        } else if (m.o.kv_int8) {
             f.q8.k = (int8_t*) host;
             f.q8.v = f.q8.k + n_far;
             f.q8.ks = (uint16_t*) (f.q8.v + n_far);
@@ -118,8 +127,20 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        const uint64_t mtp_cap = (m.o.kv_resident > 0 && m.o.max_context > 16384) ? 16384ull : (uint64_t) m.o.max_context;
+        if (m.o.kv_quantized()) {
+            const bool mf4 = m.o.kv_fp4;
+            st.mtp_kq.fp4 = mf4;
+            st.mtp_kq.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, mf4), mtp_cap);
+            st.mtp_kq.cs = st.pooled.stride();
+            st.mtp_kc = st.mtp_vc = nullptr;
+        } else {
+            st.mtp_kc = (uint16_t*) cache(kv_row * 2, mtp_cap);
+            st.mtp_vc = (uint16_t*) cache(kv_row * 2, mtp_cap);
+        }
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -127,6 +148,18 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the drafter's buffers do not fit the session's arena";
+            return false;
+        }
+        if (cudaHostAlloc((void**) &st.mtp_host_lp, (size_t) kWindow * 2 * sizeof(float),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &st.mtp_dev_lp, st.mtp_host_lp, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (st.mtp_host_lp) {
+                cudaFreeHost(st.mtp_host_lp);
+                st.mtp_host_lp = nullptr;
+            }
+            st.mtp_dev_lp = nullptr;
+            err = m.o.arch + ": out of page-locked memory for the drafter";
             return false;
         }
     }
@@ -168,13 +201,22 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     return cudaStreamSynchronize(st.stream) == cudaSuccess;
 }
 
-// The session's own window graphs gone (captured again on their next run, at the same addresses).
-void drop_graphs(SessionState& st) {
+// Drop only the MTP drafter's step graphs (when its adaptive vocab slice grows or resets).
+void drop_mtp_graphs(SessionState& st) {
+    bool any = false;
+    for (cudaGraphExec_t e : st.mtp_wg) any = any || e != nullptr;
+    if (!any) return;
+    if (st.stream) (void) cudaStreamSynchronize(st.stream);
     for (cudaGraphExec_t& e : st.mtp_wg)
         if (e) {
             cudaGraphExecDestroy(e);
             e = nullptr;
         }
+}
+
+// The session's own window graphs gone (captured again on their next run, at the same addresses).
+void drop_graphs(SessionState& st) {
+    drop_mtp_graphs(st);
     for (auto& per_buffer : st.wg)
         for (cudaGraphExec_t& e : per_buffer)
             if (e) {
@@ -207,6 +249,35 @@ void free_state(SessionState& st) {
     if (st.fork) cudaEventDestroy(st.fork);
     if (st.join) cudaEventDestroy(st.join);
     if (st.far_host) cudaFreeHost(st.far_host);
+    if (st.mtp_host_lp) {
+        cudaFreeHost(st.mtp_host_lp);
+        st.mtp_host_lp = nullptr;
+        st.mtp_dev_lp = nullptr;
+    }
+}
+
+// Expand the session's MTP head slice when CJK ([98304, kMtpCjkVocab)) or wider multilingual tokens appear,
+// ignoring trailing special/control tokens (>= n_vocab - kMtpTailVocab) already scored by the 2-matrix head.
+void Session::observe_vocab(const int32_t* toks, int n) {
+    if (!drafter_ || m_.w.head.type != kTypePtq1_0 || m_.mtp_head.w != nullptr || toks == nullptr || n <= 0) return;
+    const int64_t full_nv = g_.n_vocab;
+    if (st_.mtp_nv >= full_nv || full_nv <= kMtpVocab + kMtpTailVocab) return;
+    const int64_t tail_r0 = full_nv - kMtpTailVocab;
+    int64_t want = st_.mtp_nv;
+    for (int i = 0; i < n; ++i) {
+        const int64_t t = toks[i];
+        if (t < 98304 || t >= tail_r0) continue;
+        if (t < kMtpCjkVocab && kMtpCjkVocab + kMtpTailVocab < full_nv) {
+            want = std::max(want, kMtpCjkVocab);
+        } else {
+            want = full_nv;
+            break;
+        }
+    }
+    if (want > st_.mtp_nv) {
+        st_.mtp_nv = want;
+        drop_mtp_graphs(st_);
+    }
 }
 
 Session::~Session() {
