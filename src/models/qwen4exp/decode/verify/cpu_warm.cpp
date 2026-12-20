@@ -105,6 +105,27 @@ void warm_select(CpuWarm& c) {
     for (int e = 0; e < NE; ++e)
         if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
     c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    if (c.ssd_k > 0) {
+        const int want = std::min(c.ssd_k, 8);
+        int32_t ssd_ids[8];
+        float ssd_sc[8];
+        int n_ssd = 0;
+        for (int e = 0; e < NE; ++e) {
+            const float s = score[e];
+            if (s <= 0.0f) continue;
+            if (n_ssd == want && s <= ssd_sc[want - 1]) continue;
+            if (c.src->resident_blob(c.layer, e) != nullptr) continue;
+            int j = n_ssd < want ? n_ssd++ : want - 1;
+            while (j > 0 && ssd_sc[j - 1] < s) {
+                ssd_sc[j] = ssd_sc[j - 1];
+                ssd_ids[j] = ssd_ids[j - 1];
+                --j;
+            }
+            ssd_sc[j] = s;
+            ssd_ids[j] = (int32_t) e;
+        }
+        if (n_ssd > 0) c.src->advise_cpu(c.layer, ssd_ids, n_ssd);
+    }
 }
 
 // 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
