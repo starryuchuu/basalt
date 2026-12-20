@@ -83,6 +83,8 @@ void test_noise_throttling_and_recovery() {
     cfg.high_precision = 0.30f;
     cfg.warmup_issued = 12;
     cfg.probe_period = 8;
+    cfg.min_emit_score = 2;
+    cfg.min_edge_score = 2;
     pred.init(L, E, cfg);
 
     std::mt19937 rng(42);
@@ -129,6 +131,33 @@ void test_noise_throttling_and_recovery() {
     check(issued_after_recover > 0 && rec_rate > 0.70, "predictor must recover after switching from noise to pattern");
 }
 
+void test_min_support_suppresses_noise() {
+    constexpr int L = 6;
+    constexpr int E = 128;
+    ExpertPredictor pred;
+    pred.init(L, E);
+
+    std::mt19937 rng(123);
+    std::uniform_int_distribution<int32_t> dist(0, E - 1);
+    auto all_cold = [](int, int32_t) { return true; };
+
+    for (int w = 0; w < 60; ++w) {
+        pred.begin_window();
+        for (int l = 0; l < L; ++l) {
+            int32_t ids[2] = {dist(rng), dist(rng)};
+            int32_t p1[ExpertPredictor::kMaxPred];
+            int32_t p2[ExpertPredictor::kMaxPred];
+            int n1 = 0, n2 = 0;
+            pred.observe_and_predict(l, ids, 2, ids, 2, all_cold, p1, n1, p2, n2);
+        }
+    }
+    const auto st = pred.stats();
+    std::printf("[PASS] min-support noise suppression: issued=%llu (hits=%llu, throttled=%llu)\n",
+                (unsigned long long) st.total_issued, (unsigned long long) st.total_hits,
+                (unsigned long long) st.total_throttled);
+    check(st.total_issued < 20, "default min-support must suppress blind noise prefetches");
+}
+
 void test_boundaries() {
     constexpr int L = 4;
     constexpr int E = 16;
@@ -157,6 +186,7 @@ int main() {
     test_markov_convergence();
     test_resident_filtering();
     test_noise_throttling_and_recovery();
+    test_min_support_suppresses_noise();
     test_boundaries();
     std::printf("ALL EXPERT PREDICTOR TESTS PASSED!\n");
     return 0;

@@ -175,7 +175,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (homes_.file > 0 && file_.data() != nullptr) {
         if (!predictor_checked_) {
             predictor_checked_ = true;
-            predictor_on_ = core::exp_flag("expert_prefetch", 1.0) > 0.0;
+            predictor_on_ = core::exp_flag("expert_prefetch", 0.0) > 0.0;
             if (predictor_on_) {
                 ExpertPredictor::Config pcfg;
                 const int pk = (int) core::exp_flag("expert_prefetch_k", (double) pcfg.max_l1);
@@ -183,6 +183,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
                 pcfg.max_l2 = std::clamp(pcfg.max_l1 / 2, 0, ExpertPredictor::kMaxPred);
                 const float mp = (float) core::exp_flag("expert_prefetch_min_prec", (double) pcfg.min_precision);
                 if (mp >= 0.0f && mp <= 1.0f) pcfg.min_precision = mp;
+                const int ms = (int) core::exp_flag("expert_prefetch_min_score", (double) pcfg.min_emit_score);
+                pcfg.min_emit_score = (uint16_t) std::clamp(ms, 0, 4096);
+                const int me = (int) core::exp_flag("expert_prefetch_min_edge", (double) pcfg.min_edge_score);
+                pcfg.min_edge_score = (uint16_t) std::clamp(me, 0, 4096);
                 predictor_.init(n_layers_, n_expert_, pcfg);
             }
         }

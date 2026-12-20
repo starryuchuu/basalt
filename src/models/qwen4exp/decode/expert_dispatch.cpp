@@ -269,7 +269,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.prompt && d.src != nullptr && d.layers >= 0 && d.layers < lay.n_layers) {
         if (!d.predictor_checked) {
             d.predictor_checked = true;
-            d.predictor_on = basalt::core::exp_flag("expert_prefetch", 1.0) > 0.0;
+            d.predictor_on = basalt::core::exp_flag("expert_prefetch", 0.0) > 0.0;
             d.predictor_trace = basalt::core::exp_flag("expert_prefetch_trace", 0.0) > 0.0;
             if (d.predictor_on) {
                 ExpertPredictor::Config pcfg;
@@ -278,6 +278,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 pcfg.max_l2 = std::clamp(pcfg.max_l1 / 2, 0, ExpertPredictor::kMaxPred);
                 const float mp = (float) basalt::core::exp_flag("expert_prefetch_min_prec", (double) pcfg.min_precision);
                 if (mp >= 0.0f && mp <= 1.0f) pcfg.min_precision = mp;
+                const int ms = (int) basalt::core::exp_flag("expert_prefetch_min_score", (double) pcfg.min_emit_score);
+                pcfg.min_emit_score = (uint16_t) std::clamp(ms, 0, 4096);
+                const int me = (int) basalt::core::exp_flag("expert_prefetch_min_edge", (double) pcfg.min_edge_score);
+                pcfg.min_edge_score = (uint16_t) std::clamp(me, 0, 4096);
                 d.predictor.init((int) lay.n_layers, (int) d.n_expert, pcfg);
             }
         }

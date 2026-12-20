@@ -19,12 +19,14 @@ public:
     static constexpr int kMaxActive = 64;
 
     struct Config {
-        int max_l1 = 6;
-        int max_l2 = 3;
-        float min_precision = 0.12f;
-        float high_precision = 0.25f;
-        uint32_t warmup_issued = 32;
-        uint32_t probe_period = 16;
+        int max_l1 = 1;
+        int max_l2 = 0;
+        float min_precision = 0.40f;
+        float high_precision = 0.55f;
+        uint32_t warmup_issued = 16;
+        uint32_t probe_period = 24;
+        uint16_t min_emit_score = 10;
+        uint16_t min_edge_score = 4;
     };
 
     struct Stats {

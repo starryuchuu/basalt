@@ -15,6 +15,7 @@ constexpr int kMaxCand = 96;
 struct Cand {
     int32_t expert = -1;
     uint32_t score = 0;
+    uint16_t max_edge = 0;
 };
 
 }  // namespace
@@ -117,7 +118,6 @@ void ExpertPredictor::predict_target(const Slot* table, int src_layer, int targe
         for (int s = 0; s < kSlots; ++s) {
             const int32_t cand = slots[s].expert;
             if (cand < 0 || cand >= n_expert_ || slots[s].score == 0) continue;
-            if (is_cold != nullptr && !is_cold(is_cold_ctx, target_layer, cand)) continue;
 
             int found = -1;
             for (int c = 0; c < n_cands; ++c) {
@@ -128,32 +128,35 @@ void ExpertPredictor::predict_target(const Slot* table, int src_layer, int targe
             }
             if (found >= 0) {
                 cands[found].score += slots[s].score;
+                cands[found].max_edge = std::max(cands[found].max_edge, slots[s].score);
             } else if (n_cands < kMaxCand) {
-                cands[n_cands++] = Cand{cand, slots[s].score};
+                cands[n_cands++] = Cand{cand, slots[s].score, slots[s].score};
             } else {
                 // Replace the smallest candidate if this single slot outranks it.
                 int min_idx = 0;
                 for (int c = 1; c < kMaxCand; ++c)
                     if (cands[c].score < cands[min_idx].score) min_idx = c;
                 if (slots[s].score > cands[min_idx].score)
-                    cands[min_idx] = Cand{cand, slots[s].score};
+                    cands[min_idx] = Cand{cand, slots[s].score, slots[s].score};
             }
         }
     }
 
     if (n_cands == 0) return;
 
-    const int take = std::min(want, n_cands);
-    std::partial_sort(cands, cands + take, cands + n_cands, [](const Cand& a, const Cand& b) {
+    std::sort(cands, cands + n_cands, [](const Cand& a, const Cand& b) {
         return a.score != b.score ? a.score > b.score : a.expert < b.expert;
     });
 
     int32_t* pend = pending_.data() + (size_t) target_layer * (size_t) kMaxPred;
     int pn = (int) pend_n_[(size_t) target_layer];
-    const uint32_t min_score = cands[0].score / 4;  // drop stale low-score tail entries relative to top match
-    for (int i = 0; i < take; ++i) {
-        if (i > 0 && cands[i].score < min_score) break;
+    uint32_t top_score = 0;
+    for (int i = 0; i < n_cands && n_out < want; ++i) {
+        if (cands[i].score < cfg_.min_emit_score) break;
+        if (cands[i].max_edge < cfg_.min_edge_score) continue;
+        if (n_out > 0 && cands[i].score < top_score / 2) break;
         const int32_t e = cands[i].expert;
+        if (is_cold != nullptr && !is_cold(is_cold_ctx, target_layer, e)) continue;
         bool dup = false;
         for (int p = 0; p < pn; ++p) {
             if (pend[p] == e) {
@@ -162,6 +165,7 @@ void ExpertPredictor::predict_target(const Slot* table, int src_layer, int targe
             }
         }
         if (dup) continue;
+        if (n_out == 0) top_score = cands[i].score;
         out[n_out++] = e;
         if (pn < kMaxPred) pend[pn++] = e;
     }
@@ -244,8 +248,8 @@ void ExpertPredictor::observe_and_predict(int layer, const int32_t* all_ids, int
         return 0;
     };
 
-    const int want_l1 = budget_for(layer + 1, cfg_.max_l1, 4, 2);
-    const int want_l2 = budget_for(layer + 2, cfg_.max_l2, 2, 0);
+    const int want_l1 = budget_for(layer + 1, cfg_.max_l1, 1, 1);
+    const int want_l2 = budget_for(layer + 2, cfg_.max_l2, 0, 0);
 
     // 4. Emit filtered predictions for layer+1 and layer+2.
     if (all_ids != nullptr && n_all > 0) {

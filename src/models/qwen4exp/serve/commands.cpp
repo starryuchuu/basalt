@@ -234,6 +234,19 @@ void Engine::at_exit() {
     (void) xq_drain();
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
+    const auto pstats = drive.d.predictor.stats();
+    if (pstats.total_issued > 0 || pstats.total_throttled > 0) {
+        basalt::log::info("basalt serve", "expert prefetch: %.1f%% hit (%llu/%llu, %llu throttled)",
+                          pstats.hit_rate() * 100.0, (unsigned long long) pstats.total_hits,
+                          (unsigned long long) pstats.total_issued,
+                          (unsigned long long) pstats.total_throttled);
+    }
+    if (wddm_guard_ready_ && (wddm_guard_.shrink_count() > 0 || wddm_guard_.grow_count() > 0)) {
+        basalt::log::info("basalt serve", "WDDM guard summary: %llu shrinks, %llu regrows (final reserve %lld MiB)",
+                          (unsigned long long) wddm_guard_.shrink_count(),
+                          (unsigned long long) wddm_guard_.grow_count(),
+                          (long long) wddm_guard_reserve_mib_);
+    }
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 

@@ -62,7 +62,7 @@ bool Engine::round_begin(int running, std::string& e) {
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
             bt_ds = n1;
             const auto pstats = drive.d.predictor.stats();
-            if (pstats.total_issued > 0) {
+            if (pstats.total_issued > 0 || pstats.total_throttled > 0) {
                 basalt::log::info("basalt batch", "expert prefetch: %.1f%% hit (%llu/%llu, %llu throttled)",
                                   pstats.hit_rate() * 100.0, (unsigned long long) pstats.total_hits,
                                   (unsigned long long) pstats.total_issued,
@@ -139,6 +139,15 @@ bool Engine::round_begin(int running, std::string& e) {
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
         if (!ok) { e = "an adaptive refill failed"; return false; }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+        if (ba_win % 256 == 0 && ba_win > 0 && bt_windows == 0) {
+            const auto pstats = drive.d.predictor.stats();
+            if (pstats.total_issued > 0 || pstats.total_throttled > 0) {
+                basalt::log::info("basalt serve", "expert prefetch (window %lld): %.1f%% hit (%llu/%llu, %llu throttled)",
+                                  (long long) ba_win, pstats.hit_rate() * 100.0,
+                                  (unsigned long long) pstats.total_hits, (unsigned long long) pstats.total_issued,
+                                  (unsigned long long) pstats.total_throttled);
+            }
+        }
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
             basalt::log::info("basalt batch adapt", "window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
