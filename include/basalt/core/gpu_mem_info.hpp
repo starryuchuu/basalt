@@ -11,8 +11,10 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace basalt::core {
 
@@ -143,6 +145,53 @@ inline bool current_device_unified_memory() {
     if (!current_device_integrated()) return false;
     size_t own_free = 0, own_total = 0;
     return !nvml_device_memory(own_free, own_total);
+}
+
+/// Queries live DXGI Local and Non-Local video memory budgets for the current CUDA device on Windows WDDM.
+/// Caches each ordinal's adapter LUID and node mask after the first lookup so runtime polling avoids
+/// repeating `cudaGetDeviceProperties`. Returns false on non-Windows platforms or when unavailable.
+inline bool query_current_device_vram_budget(basalt::platform::VramBudget& out) {
+#if defined(_WIN32)
+    struct CachedLuid {
+        std::atomic<int> state{0};   // 0 = uninitialized, 1 = initializing, 2 = ready, -1 = unavailable
+        char luid[8] = {};
+        uint32_t node_mask = 0;
+    };
+    static CachedLuid cache[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        out = basalt::platform::VramBudget{};
+        return false;
+    }
+    CachedLuid& entry = cache[dev];
+    int s = entry.state.load(std::memory_order_acquire);
+    if (s == 0) {
+        int expected = 0;
+        if (entry.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.luidDeviceNodeMask != 0) {
+                std::memcpy(entry.luid, prop.luid, 8);
+                entry.node_mask = prop.luidDeviceNodeMask;
+                s = 2;
+            } else {
+                (void) cudaGetLastError();
+                s = -1;
+            }
+            entry.state.store(s, std::memory_order_release);
+        } else {
+            while ((s = entry.state.load(std::memory_order_acquire)) == 1) {}
+        }
+    }
+    if (s != 2) {
+        out = basalt::platform::VramBudget{};
+        return false;
+    }
+    return basalt::platform::query_vram_budget(out, entry.luid, entry.node_mask);
+#else
+    out = basalt::platform::VramBudget{};
+    return false;
+#endif
 }
 
 }  // namespace basalt::core

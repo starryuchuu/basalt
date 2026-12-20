@@ -14,6 +14,7 @@
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/expert_predictor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -716,6 +717,9 @@ private:
     float* zero_row_ = nullptr;
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
+    ExpertPredictor predictor_;
+    bool predictor_checked_ = false;
+    bool predictor_on_ = false;
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 

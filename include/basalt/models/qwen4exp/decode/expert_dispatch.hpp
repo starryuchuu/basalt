@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/expert_predictor.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -129,6 +130,11 @@ struct ExpertDispatch {
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
     /// The server's expert map: the sample's routed entries in verify windows (counted once the server asks for it).
     ExpertMapTally map;
+    /// Cross-layer expert predictor for lookahead SSD/file-backed cold miss prefetching.
+    ExpertPredictor predictor;
+    bool predictor_checked = false;
+    bool predictor_on = false;
+    bool predictor_trace = false;
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
     /// engine computing from a half-filled `parts`.

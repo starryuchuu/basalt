@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -264,6 +265,80 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.peer != nullptr && !ext && !peer_ok)   // a wide window: the peer's entries run on the CPU, from the host's blob
         for (int64_t i = 0; i < n; ++i)
             if (kind[i] == 2) kind[i] = -1;
+    // Cross-layer lookahead prefetch for file-backed cold misses (overlaps NVMe read-ahead with current layer compute).
+    if (!d.prompt && d.src != nullptr && d.layers >= 0 && d.layers < lay.n_layers) {
+        if (!d.predictor_checked) {
+            d.predictor_checked = true;
+            d.predictor_on = basalt::core::exp_flag("expert_prefetch", 1.0) > 0.0;
+            d.predictor_trace = basalt::core::exp_flag("expert_prefetch_trace", 0.0) > 0.0;
+            if (d.predictor_on) {
+                ExpertPredictor::Config pcfg;
+                const int pk = (int) basalt::core::exp_flag("expert_prefetch_k", (double) pcfg.max_l1);
+                pcfg.max_l1 = std::clamp(pk, 1, ExpertPredictor::kMaxPred);
+                pcfg.max_l2 = std::clamp(pcfg.max_l1 / 2, 0, ExpertPredictor::kMaxPred);
+                const float mp = (float) basalt::core::exp_flag("expert_prefetch_min_prec", (double) pcfg.min_precision);
+                if (mp >= 0.0f && mp <= 1.0f) pcfg.min_precision = mp;
+                d.predictor.init((int) lay.n_layers, (int) d.n_expert, pcfg);
+            }
+        }
+        if (d.predictor_on && d.predictor.ready()) {
+            if (d.layers == 0) d.predictor.begin_window();
+            int32_t uniq_all[ExpertPredictor::kMaxActive];
+            int32_t uniq_cold[ExpertPredictor::kMaxActive];
+            int n_all = 0, n_cold = 0;
+            bool any_file_cold = false;
+            auto is_cold_file = [&](int tl, int32_t e) -> bool {
+                if (e < 0 || e >= d.n_expert) return false;
+                if (d.host_res != nullptr && d.host_res[(size_t) tl * (size_t) d.n_expert + (size_t) e] >= 0)
+                    return false;
+                if (d.peer != nullptr && d.peer->has(tl, e)) return false;
+                if (d.predictor_trace) return true;
+                int fd = -1;
+                uint64_t off = 0;
+                return d.src->file_extent(tl, e, fd, off);
+            };
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert) continue;
+                bool dup = false;
+                for (int j = 0; j < n_all; ++j)
+                    if (uniq_all[j] == e) { dup = true; break; }
+                if (dup) continue;
+                if (n_all < ExpertPredictor::kMaxActive) uniq_all[n_all++] = e;
+                if (kind[i] < 0) {
+                    const bool cold = d.predictor_trace ? true : [&] {
+                        int fd = -1;
+                        uint64_t off = 0;
+                        return d.src->file_extent(d.layers, e, fd, off);
+                    }();
+                    if (cold && n_cold < ExpertPredictor::kMaxActive) {
+                        uniq_cold[n_cold++] = e;
+                        any_file_cold = true;
+                    }
+                }
+            }
+            if (any_file_cold || d.predictor_trace) {
+                int32_t pred1[ExpertPredictor::kMaxPred];
+                int32_t pred2[ExpertPredictor::kMaxPred];
+                int n1 = 0, n2 = 0;
+                d.predictor.observe_and_predict((int) d.layers, uniq_all, n_all, uniq_cold, n_cold,
+                                                is_cold_file, pred1, n1, pred2, n2);
+                if (!d.predictor_trace) {
+                    if (n1 > 0) d.src->advise_cpu(d.layers + 1, pred1, n1);
+                    if (n2 > 0) d.src->advise_cpu(d.layers + 2, pred2, n2);
+                }
+            } else {
+                // Still advance layer history so the next file-cold layer can train from this layer's active routing.
+                int32_t pred1[ExpertPredictor::kMaxPred];
+                int32_t pred2[ExpertPredictor::kMaxPred];
+                int n1 = 0, n2 = 0;
+                d.predictor.observe_and_predict((int) d.layers, uniq_all, n_all, nullptr, 0,
+                                                is_cold_file, pred1, n1, pred2, n2);
+                if (n1 > 0) d.src->advise_cpu(d.layers + 1, pred1, n1);
+                if (n2 > 0) d.src->advise_cpu(d.layers + 2, pred2, n2);
+            }
+        }
+    }
     if (peer_ok && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {

@@ -425,4 +425,17 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n);
 /// through a descriptor are therefore warmed as they are read, not ahead of it.
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
 
+/// Live per-process DXGI video memory budget on Windows WDDM (local GPU VRAM and non-local shared system RAM).
+struct VramBudget {
+    uint64_t local_budget = 0;
+    uint64_t local_usage = 0;
+    uint64_t non_local_budget = 0;
+    uint64_t non_local_usage = 0;
+    bool valid = false;
+};
+
+/// Queries DXGI Local and Non-Local video memory budgets for the adapter matching `luid` and `node_mask`.
+/// Returns false on non-Windows platforms or when the adapter cannot be queried.
+bool query_vram_budget(VramBudget& out, const char* luid, uint32_t node_mask);
+
 }  // namespace basalt::platform

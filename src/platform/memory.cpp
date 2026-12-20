@@ -357,6 +357,48 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
     return found;
 }
 
+bool query_vram_budget(VramBudget& out, const char* luid, uint32_t node_mask) {
+    out = VramBudget{};
+    if (!luid || !node_mask) return false;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**) &factory))) return false;
+    bool found = false;
+    int64_t min_headroom = INT64_MAX;
+    for (UINT i = 0; !found; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        IDXGIAdapter3* budget_adapter = nullptr;
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && std::memcmp(&desc.AdapterLuid, luid, 8) == 0 &&
+            SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**) &budget_adapter))) {
+            for (UINT node = 0; node < 32; ++node) {
+                if (!(node_mask & (uint32_t(1) << node))) continue;
+                DXGI_QUERY_VIDEO_MEMORY_INFO local_info{};
+                if (FAILED(budget_adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_info)))
+                    continue;
+                if (local_info.Budget == 0) continue;
+                DXGI_QUERY_VIDEO_MEMORY_INFO non_local_info{};
+                const bool have_nl = SUCCEEDED(budget_adapter->QueryVideoMemoryInfo(
+                    node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local_info));
+                const int64_t headroom = (int64_t) local_info.Budget - (int64_t) local_info.CurrentUsage;
+                if (!found || headroom < min_headroom) {
+                    min_headroom = headroom;
+                    out.local_budget = local_info.Budget;
+                    out.local_usage = local_info.CurrentUsage;
+                    out.non_local_budget = have_nl ? non_local_info.Budget : 0;
+                    out.non_local_usage = have_nl ? non_local_info.CurrentUsage : 0;
+                    out.valid = true;
+                }
+                found = true;
+            }
+            budget_adapter->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return found && out.valid;
+}
+
 #else
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)
@@ -594,6 +636,7 @@ void free_region(void* p, uint64_t bytes) {
 }
 
 bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+bool query_vram_budget(VramBudget& out, const char*, uint32_t) { out = VramBudget{}; return false; }
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,

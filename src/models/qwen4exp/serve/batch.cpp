@@ -61,6 +61,13 @@ bool Engine::round_begin(int running, std::string& e) {
                               (double) (n1.misses - bt_ds.misses) / (w * L), (double) (n1.entries - bt_ds.entries) / (w * L),
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
             bt_ds = n1;
+            const auto pstats = drive.d.predictor.stats();
+            if (pstats.total_issued > 0) {
+                basalt::log::info("basalt batch", "expert prefetch: %.1f%% hit (%llu/%llu, %llu throttled)",
+                                  pstats.hit_rate() * 100.0, (unsigned long long) pstats.total_hits,
+                                  (unsigned long long) pstats.total_issued,
+                                  (unsigned long long) pstats.total_throttled);
+            }
         }
         const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
@@ -80,6 +87,7 @@ bool Engine::round_begin(int running, std::string& e) {
     }
     trims_due_apply();
     room_take();
+    wddm_guard_tick();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round

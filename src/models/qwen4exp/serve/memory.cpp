@@ -97,7 +97,7 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
 bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
-                          const std::function<bool(std::string&)>& before_reclaim) {
+                          const std::function<bool(std::string&)>& before_reclaim, bool allow_segmented) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -114,7 +114,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         e = for_sleep ? "SLEEP and WAKE: not with a layer split (--gpu-mode split)" : "VRAM: not with a layer split (--gpu-mode split)";
         return false;
     }
-    if ((!o.vram_elastic && !for_sleep) || !xcache.segmented()) {
+    if ((!o.vram_elastic && !for_sleep && !allow_segmented) || !xcache.segmented()) {
         e = for_sleep ? "SLEEP needs a segmented expert cache (an elastic KV cache or --vram-elastic)"
                       : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
         return false;
@@ -318,7 +318,110 @@ int Engine::init_memory() {
     src.set_homes_reserve(256ull << 20);
     if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
         basalt::log::info("basalt serve", "RAM %.2f GiB free", (double) avail / 1073741824.0);
+    wddm_guard_init();
     return 0;
+}
+
+void Engine::wddm_guard_init() {
+    wddm_guard_ready_ = false;
+    wddm_guard_reserve_mib_ = (int64_t) o.vram_reserve_mib;
+    if (g.dense() || !stages.empty() || peer.valid() || !xcache.segmented()) return;
+
+    const bool default_on =
+#if defined(_WIN32)
+        basalt::platform::gpu_memory_pages();
+#else
+        false;
+#endif
+    const bool enabled = basalt::core::exp_flag("wddm_guard", default_on ? 1.0 : 0.0) > 0.0;
+    if (!enabled) return;
+
+    basalt::platform::VramBudget dxgi;
+    const bool have_dxgi = basalt::core::query_current_device_vram_budget(dxgi);
+    if (have_dxgi) {
+        constexpr double GiB = 1073741824.0;
+        basalt::log::info("basalt serve",
+                          "DXGI VRAM: local %.2f/%.2f GiB, non-local %.2f/%.2f GiB",
+                          (double) dxgi.local_usage / GiB, (double) dxgi.local_budget / GiB,
+                          (double) dxgi.non_local_usage / GiB, (double) dxgi.non_local_budget / GiB);
+    }
+
+    basalt::core::WddmGuardConfig cfg;
+    cfg.enabled = true;
+    cfg.poll_interval_ms = (int64_t) std::max(0.0, basalt::core::exp_flag("wddm_poll_ms", 120.0));
+    cfg.cooldown_ms = (int64_t) std::max(0.0, basalt::core::exp_flag("wddm_cooldown_ms", 5000.0));
+    cfg.base_reserve_mib = std::max<int64_t>((int64_t) o.vram_reserve_mib, (int64_t) vram_floor_mib());
+    cfg.floor_reserve_mib = std::max<int64_t>(256, (int64_t) vram_floor_mib());
+    cfg.spill_threshold_mib = (int64_t) std::max(16.0, basalt::core::exp_flag("wddm_spill_mib", 64.0));
+    cfg.regrow_margin_mib = 128;
+    cfg.step_mib = 64;
+    cfg.requested_headroom_mib = (int) basalt::core::exp_flag("wddm_headroom_mib", 0.0);
+    wddm_guard_.configure(cfg);
+    wddm_guard_reserve_mib_ = cfg.base_reserve_mib;
+    wddm_guard_ready_ = have_dxgi;
+    if (wddm_guard_ready_) {
+        basalt::log::info("basalt serve",
+                          "WDDM guard: on (poll %lld ms, spill %lld MiB, headroom %d MiB, base reserve %lld MiB)",
+                          (long long) cfg.poll_interval_ms, (long long) cfg.spill_threshold_mib,
+                          cfg.requested_headroom_mib, (long long) cfg.base_reserve_mib);
+    }
+}
+
+void Engine::wddm_guard_tick() {
+    if (!wddm_guard_ready_ || !xcache.segmented() || !stages.empty() || peer.valid() || g.dense()) return;
+    if (loan_return_.residency_pending || xq_stage != 0 || ba_job || !pending.empty()) return;
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) return;
+
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               Clock::now().time_since_epoch()).count();
+    if (!wddm_guard_.should_poll(now_ms)) return;
+
+    basalt::platform::VramBudget dxgi;
+    const bool have_dxgi = basalt::core::query_current_device_vram_budget(dxgi);
+    size_t nvml_free = 0, nvml_total = 0;
+    const bool have_nvml = basalt::core::nvml_device_memory(nvml_free, nvml_total);
+    size_t gpu_free = 0, gpu_total = 0;
+    if (basalt::core::gpu_mem_info(&gpu_free, &gpu_total) != cudaSuccess) return;
+
+    basalt::core::WddmSnapshot snap;
+    snap.dxgi_valid = have_dxgi;
+    snap.local_budget = dxgi.local_budget;
+    snap.local_usage = dxgi.local_usage;
+    snap.non_local_usage = dxgi.non_local_usage;
+    snap.nvml_valid = have_nvml;
+    snap.nvml_free = (uint64_t) nvml_free;
+    snap.nvml_total = (uint64_t) nvml_total;
+    snap.gpu_free = (uint64_t) gpu_free;
+    snap.has_evicted = !vram_evicted.empty() || xcache.mapped_bytes() < xcache.full_bytes();
+    snap.current_reserve_mib = wddm_guard_reserve_mib_ >= 0 ? wddm_guard_reserve_mib_ : (int64_t) o.vram_reserve_mib;
+
+    const basalt::core::WddmDecision dec = wddm_guard_.evaluate(snap, now_ms);
+    if (dec.action == basalt::core::WddmAction::None) return;
+
+    std::string verr, reply;
+    const std::string cmd = "VRAM " + std::to_string(dec.target_reserve_mib);
+    // Always pass non-null &reply so vram_command never writes to stdout (the serve protocol pipe).
+    if (!vram_command(cmd, verr, /*for_sleep=*/false, &reply, {}, /*allow_segmented=*/true)) {
+        basalt::log::warn("basalt serve", "WDDM guard %s failed (%s): %s",
+                          dec.action == basalt::core::WddmAction::Shrink ? "shrink" : "regrow",
+                          dec.reason, verr.c_str());
+        return;
+    }
+    wddm_guard_reserve_mib_ = dec.target_reserve_mib;
+    if (dec.action == basalt::core::WddmAction::Shrink) {
+        basalt::log::warn("basalt serve",
+                          "WDDM guard shrink (%s): reserve -> %lld MiB (local %.2f/%.2f GiB, non-local %.2f GiB, headroom cap %lld MiB)",
+                          dec.reason, (long long) dec.target_reserve_mib,
+                          (double) dxgi.local_usage / 1073741824.0, (double) dxgi.local_budget / 1073741824.0,
+                          (double) dxgi.non_local_usage / 1073741824.0, (long long) dec.headroom_mib);
+    } else {
+        basalt::log::info("basalt serve",
+                          "WDDM guard regrow (%s): reserve -> %lld MiB (local %.2f/%.2f GiB, non-local %.2f GiB)",
+                          dec.reason, (long long) dec.target_reserve_mib,
+                          (double) dxgi.local_usage / 1073741824.0, (double) dxgi.local_budget / 1073741824.0,
+                          (double) dxgi.non_local_usage / 1073741824.0);
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve

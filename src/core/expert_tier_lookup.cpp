@@ -1,6 +1,8 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
@@ -121,6 +123,7 @@ void ExpertTier::begin_token(int n_tokens) {
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
+    if (predictor_.ready()) predictor_.begin_window();
 }
 
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
@@ -167,6 +170,68 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
+        }
+    }
+    if (homes_.file > 0 && file_.data() != nullptr) {
+        if (!predictor_checked_) {
+            predictor_checked_ = true;
+            predictor_on_ = core::exp_flag("expert_prefetch", 1.0) > 0.0;
+            if (predictor_on_) {
+                ExpertPredictor::Config pcfg;
+                const int pk = (int) core::exp_flag("expert_prefetch_k", (double) pcfg.max_l1);
+                pcfg.max_l1 = std::clamp(pk, 1, ExpertPredictor::kMaxPred);
+                pcfg.max_l2 = std::clamp(pcfg.max_l1 / 2, 0, ExpertPredictor::kMaxPred);
+                const float mp = (float) core::exp_flag("expert_prefetch_min_prec", (double) pcfg.min_precision);
+                if (mp >= 0.0f && mp <= 1.0f) pcfg.min_precision = mp;
+                predictor_.init(n_layers_, n_expert_, pcfg);
+            }
+        }
+        if (predictor_on_ && predictor_.ready()) {
+            if (layer == 0) predictor_.begin_window();
+            int32_t uniq_all[ExpertPredictor::kMaxActive];
+            int32_t uniq_cold[ExpertPredictor::kMaxActive];
+            int n_all = 0, n_cold = 0;
+            for (int i = 0; i < k; ++i) {
+                if (lk.dropped[i]) continue;
+                const int32_t e = lk.experts[i];
+                bool dup = false;
+                for (int j = 0; j < n_all; ++j)
+                    if (uniq_all[j] == e) { dup = true; break; }
+                if (dup) continue;
+                if (n_all < ExpertPredictor::kMaxActive) uniq_all[n_all++] = e;
+                if (lk.dev[i] == nullptr && lk.peer[i] == nullptr && !pinned(layer, e) &&
+                    n_cold < ExpertPredictor::kMaxActive) {
+                    uniq_cold[n_cold++] = e;
+                }
+            }
+            auto is_cold_file = [&](int tl, int32_t e) -> bool {
+                if (tl < 0 || tl >= n_layers_ || e < 0 || e >= n_expert_) return false;
+                const size_t tidx = (size_t) tl * (size_t) n_expert_ + (size_t) e;
+                if (res_[tidx] >= 0 || pinned(tl, e)) return false;
+                if (!peers_.empty() && peer_for(tl)->slot_ptr(tl, e) != nullptr) return false;
+                return true;
+            };
+            int32_t pred1[ExpertPredictor::kMaxPred];
+            int32_t pred2[ExpertPredictor::kMaxPred];
+            int n1 = 0, n2 = 0;
+            predictor_.observe_and_predict(layer, uniq_all, n_all, uniq_cold, n_cold,
+                                           is_cold_file, pred1, n1, pred2, n2);
+            const void* addrs[ExpertPredictor::kMaxPred * 2];
+            uint64_t sizes[ExpertPredictor::kMaxPred * 2];
+            size_t np = 0;
+            for (int i = 0; i < n1; ++i) {
+                const int tl = layer + 1;
+                addrs[np] = file_.data() + blob_off_at(tl, pred1[i]);
+                sizes[np] = blob_bytes_at(tl, pred1[i]);
+                ++np;
+            }
+            for (int i = 0; i < n2; ++i) {
+                const int tl = layer + 2;
+                addrs[np] = file_.data() + blob_off_at(tl, pred2[i]);
+                sizes[np] = blob_bytes_at(tl, pred2[i]);
+                ++np;
+            }
+            if (np > 0) platform::advise_willneed(addrs, sizes, np);
         }
     }
     return true;

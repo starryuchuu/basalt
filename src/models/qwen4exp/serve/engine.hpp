@@ -36,6 +36,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/wddm_guard.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -560,7 +561,10 @@ private:
     void relend();
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
-                      const std::function<bool(std::string&)>& before_reclaim = {});
+                      const std::function<bool(std::string&)>& before_reclaim = {},
+                      bool allow_segmented = false);
+    void wddm_guard_init();
+    void wddm_guard_tick();
     int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache);
@@ -774,6 +778,9 @@ private:
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
+    basalt::core::WddmGuard wddm_guard_;
+    bool wddm_guard_ready_ = false;
+    int64_t wddm_guard_reserve_mib_ = -1;
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
