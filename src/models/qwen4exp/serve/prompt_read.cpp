@@ -75,6 +75,18 @@ struct Engine::LoanEvents {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
+    if (!p.lent.empty()) {
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        pairs.reserve(p.lent.size());
+        for (const auto& [i, slot] : p.lent) {
+            (void) slot;
+            const int64_t layer = i / rt_.g.n_expert, ex = i % rt_.g.n_expert;
+            if (!rt_.srcp->pinned(layer, ex))
+                pairs.emplace_back((int32_t) layer, (int32_t) ex);
+        }
+        if (!pairs.empty())
+            (void) rt_.srcp->advise_pairs(pairs.data(), (int64_t) pairs.size());
+    }
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
